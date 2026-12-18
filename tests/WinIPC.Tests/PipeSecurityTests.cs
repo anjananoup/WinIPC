@@ -136,6 +136,22 @@ public class PipeSecurityTests
         Assert.True(error == (admitted ? 0 : NativeMethods.ERROR_ACCESS_DENIED), $"Win32 error {error} for {mode}; pipe security: {sddl}");
     }
 
+    // TEMP diagnostic
+    [WindowsTheory]
+    [InlineData("D:P(A;;GA;;;{self})S:(ML;;NWNR;;;LW)")]
+    [InlineData("D:P(A;;GA;;;{self})(A;;0x12019b;;;S-1-15-2-1)S:(ML;;NWNR;;;LW)")]
+    [InlineData("D:P(A;;GA;;;{self})(A;;0x12019b;;;IU)S:(ML;;NWNR;;;LW)")]
+    [InlineData("D:P(A;;GA;;;{self})(A;;0x12019b;;;AC)S:(ML;;NWNR;;;LW)")]
+    [InlineData("D:P(A;;GA;;;{self})(A;;0x12019b;;;S-1-15-3-1)S:(ML;;NWNR;;;LW)")]
+    [InlineData("D:P(A;;GA;;;{self})(A;;GA;;;S-1-15-2-1)S:(ML;;NWNR;;;LW)")]
+    public async Task Diag_low_probe(string template)
+    {
+        string name = NewPipeName();
+        using IpcHost host = await StartHostAsync(name, PipeAccess.Sddl(template.Replace("{self}", SelfSid())));
+        int error = LowIntegrityProbe.TryOpen(name);
+        Assert.True(error == 0, $"DIAG error {error} for {template}");
+    }
+
     [WindowsFact]
     public async Task Host_reads_the_client_identity()
     {
