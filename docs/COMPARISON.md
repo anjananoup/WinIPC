@@ -23,7 +23,7 @@ Where a claim is a judgement rather than a measurement, it says so. Corrections 
 | [MessagePipe.Interprocess](https://github.com/Cysharp/MessagePipe) | 1.8.2 | Pub/sub and RPC across processes, DI-centred | MIT |
 | [TinyIpc](https://github.com/steamcore/TinyIpc) | 6.0.0 | Serverless broadcast bus on memory-mapped files | MIT |
 
-UiPath.Ipc, MessagePipe.Interprocess and TinyIpc are in the feature tables but weren't benchmarked. UiPath.Ipc has no stable nuget.org release. MessagePipe needs a DI container setup. TinyIpc broadcasts through shared memory rather than doing request/response.
+UiPath.Ipc is in the feature tables but isn't benchmarked: it isn't on nuget.org at all, only on UiPath's own package feed, and the harness doesn't add third-party feeds to CI. MessagePipe.Interprocess is in the echo table and the broadcast table. TinyIpc has no request/response, so it is only in the broadcast table.
 
 ## Compatibility
 
@@ -71,10 +71,26 @@ Same echo workload for every library over real named pipes. Host and client run 
 | StreamJsonRpc | defaults (JSON, header-delimited) | 214–218 µs | 292–302 µs | 2.5 ms | 32 ms | 42,700–44,400/s |
 | GrpcDotNetNamedPipes | unary call, raw byte marshaller | 137–139 µs | 234–241 µs | 238–244 µs | 1.25–1.27 ms | 11,900–12,300/s |
 | ServiceWire | synchronous proxy | **36 µs** | **62–69 µs** | **89–105 µs** | 1.2–1.6 ms | n/a (one call at a time per client) |
+| MessagePipe.Interprocess | `IRemoteRequestHandler` over a named pipe, MessagePack, one DI container per side | 73–107 µs | 155–169 µs | 134–153 µs | 1.17–1.31 ms | 9,800–10,200/s |
 
-Not shown in the table: WinIPC's file streams move 400–550 MB/s over pipes with SHA-256 verification, and its events reach 400–600k/s to one subscriber (BENCHMARKS.md). None of the other request/response libraries has an equivalent.
+The MessagePipe row comes from a later pair of runs than the others (the pull request that added it), on a runner of similar speed. In those runs WinIPC's default row measured 48–76 µs, 1.82–1.87 ms and 183,000–188,000/s.
+
+Not shown in the table: WinIPC's file streams move 400–550 MB/s over pipes with SHA-256 verification (BENCHMARKS.md). None of the other request/response libraries has an equivalent.
+
+**Broadcast to one subscriber** (256-byte messages). Messages are published back to back in batches of 500, and each batch is waited for, so no library has to queue more than one batch. Latency is publish to receipt, one message at a time. Two runs each. TinyIpc runs in its own process (`benchmarks/WinIPC.Comparison.TinyIpc`) with a WinIPC reference row; WinIPC measured 200,000–235,000/s there.
+
+| Library | Setup | Messages/s | Latency p50 | Latency p99 |
+|---|---|---|---|---|
+| **WinIPC** | events: host publishes, client subscribes; per-frame AES-GCM tag | **358,000–367,000/s** | 32–33 µs | 65–82 µs |
+| MessagePipe.Interprocess | `IDistributedPublisher`/`IDistributedSubscriber` over a named pipe, MessagePack | 41,600/s | **24 µs** | **54–55 µs** |
+| TinyIpc | `TinyMessageBus` defaults: memory-mapped file, named sync objects, no server | 670–680/s | 1.37–1.39 ms | 2.0–2.1 ms |
+
 
 **Reading the numbers.**
+- **Broadcast:** WinIPC delivers about 9× MessagePipe's rate and over 500× TinyIpc's, because it batches events into few pipe writes. MessagePipe has the lowest one-at-a-time latency, about 8 µs less than WinIPC: it has no per-frame tag and no handshake-derived session. TinyIpc trades speed for having no server at all: every message goes through a memory-mapped file guarded by named, cross-process synchronization objects.
+- **MessagePipe.Interprocess requests** are close to gRPC: decent single-call latency, about 10,000 calls/s with many in flight. Its server handles remote requests one at a time.
+- **Cross-platform note (not in the tables).** On Linux, where .NET named pipes are Unix sockets, MessagePipe.Interprocess 1.8.2's pipe transport lost most messages published back to back and hung with two concurrent remote requests. On Windows it did neither. Disposing its container can crash the process: the pipe worker's receive loop throws an `OperationCanceledException` that nothing observes, seen in a Windows CI run. The harness keeps its containers open until exit.
+- **TinyIpc's dependencies:** version 6.0.0 targets net10.0, net11.0 and netstandard2.0. A net8.0 app gets the netstandard2.0 build together with the 11.0 `Microsoft.Extensions.*` and `System.*` packages, which warn that they aren't tested on net8.0. That is why it is benchmarked in a separate project.
 - **Many calls in flight:** WinIPC has the highest throughput, about 3–4× StreamJsonRpc and over 10× gRPC over pipes. Batched writes, read-ahead and one pipe per session pay off here. The gap between WinIPC's AES-GCM and HMAC rows here comes from the order they ran in: in a run that interleaved the variants twice each, AES-GCM reached 179–186k/s and HMAC 170–181k/s.
 - **Small calls one at a time:** ServiceWire is fastest. It uses blocking synchronous I/O with no async hops, at the cost of concurrency and AOT. WinIPC comes next with every integrity setting, ahead of H.Pipes, gRPC and StreamJsonRpc.
 - **Large single requests (64 KB–1 MB):** rc.1 was 3.5–4× slower than the raw pipe at 1 MB, and behind gRPC and ServiceWire. In rc.2 the default is about 2.1× the raw pipe (1.9 ms), within about 0.7 ms of gRPC and ServiceWire. With integrity off it matches them. The remaining cost is the AES-GCM tag (about 0.1 ms per MB per side) and the two arrays the byte serializer hands to user code. The other copies and allocations are gone (BENCHMARKS.md).
@@ -111,6 +127,6 @@ Not shown in the table: WinIPC's file streams move 400–550 MB/s over pipes wit
 - you need serverless broadcast of small messages: TinyIpc.
 
 **Improvements this comparison points to for WinIPC:**
-1. ~~A pooled, copy-free request path for large payloads, plus a faster MAC option~~: done in rc.2 (pooled buffers, no-copy writes, AES-GCM tags). A serializer API that writes into pooled buffers would remove the last two copies.
+1. ~~A pooled, copy-free request path for large payloads, plus a faster MAC option~~: done in rc.2 (pooled buffers, no-copy writes, AES-GCM tags), and after rc.2 `IIpcBufferSerializer<T>` and `IpcPayload` remove the last two copies (BENCHMARKS.md).
 2. Typed proxies through the planned source generator.
 3. ~~A license before the 1.0 release~~: MIT.
