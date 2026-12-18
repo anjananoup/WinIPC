@@ -12,8 +12,8 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the full design.
 
 ## Status
 
-Alpha. **Phases 1–5 are done**: framing, sessions, Request and Command, keep-alive, logging, the in-memory transport, the named pipe transport with baseline protections, pipe permissions (`PipeAccess`), OS-verified peer identity (`PeerIdentity`), allowed-app rules, trusted hosts, per-action permissions, handshake modes (OS identity, pre-shared key, parent-child, custom), per-frame HMAC, security presets and broadcast events (topics with per-topic access, sticky values, slow-consumer policies and rate limits) and file transfer over a separate stream connection (2 MB chunks, flow control, SHA-256 verification, safe file names, overwrite policies, resume).
-Serializer adapters (Phase 6) and hardening (Phase 7) come next (see the roadmap in the design doc).
+Alpha. **Phases 1–6 are done**: framing, sessions, Request and Command, keep-alive, logging, the in-memory transport, the named pipe transport with baseline protections, pipe permissions (`PipeAccess`), OS-verified peer identity (`PeerIdentity`), allowed-app rules, trusted hosts, per-action permissions, handshake modes (OS identity, pre-shared key, parent-child, custom), per-frame HMAC, security presets and broadcast events (topics with per-topic access, sticky values, slow-consumer policies and rate limits) and file transfer over a separate stream connection (2 MB chunks, flow control, SHA-256 verification, safe file names, overwrite policies, resume).
+Hardening (Phase 7) comes next (see the roadmap in the design doc).
 
 | Package | Contents |
 |---|---|
@@ -52,7 +52,16 @@ else
 
 Requests return an `IpcResult<T>` instead of throwing for timeouts, remote errors and disconnects.
 Handlers can throw `IpcHandlerException(code, message)` to send a specific error back.
-Use your own `IIpcSerializer<T>` (for example source-generated System.Text.Json or Protobuf) for message types.
+For typed messages, use an adapter package or write your own `IIpcSerializer<T>`:
+
+```csharp
+// WinIPC.Serialization.SystemTextJson: source-generated, so no reflection under Native AOT
+IIpcSerializer<Order> orders = IpcJson.Serializer(AppJson.Default.Order);
+// WinIPC.Serialization.Protobuf
+IIpcSerializer<OrderMsg> orderMsgs = IpcProtobuf.Serializer(OrderMsg.Parser);
+// WinIPC.Extensions.Logging: library logs go to your ILoggerFactory
+var host = new IpcHostBuilder("my-app").UseMicrosoftLogging(loggerFactory).Build();
+```
 
 ## Build and test
 

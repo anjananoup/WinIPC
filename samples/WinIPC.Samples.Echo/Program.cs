@@ -16,6 +16,7 @@ const string Endpoint = "winipc.samples.echo";
 string mode = args.Length > 0 ? args[0] : "demo";
 bool windows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
 var logger = new ConsoleLogger();
+IIpcSerializer<SumRequest> SumJson = IpcJson.Serializer(SampleJson.Default.SumRequest);
 
 switch (mode)
 {
@@ -52,6 +53,9 @@ async Task<IpcHost> RunHostAsync(IIpcTransport transport, bool waitForEnter)
 
     host.Requests.Handle("echo", IpcSerializers.Utf8String, IpcSerializers.Utf8String,
         (string text, IpcRequestContext ctx) => $"echo from host: {text} (you are pid {ctx.Sender.ProcessId})");
+    // Typed messages: System.Text.Json with source generation, so no reflection under Native AOT.
+    host.Requests.Handle("sum", SumJson, SumJson,
+        (SumRequest req, IpcRequestContext _) => new SumRequest { Numbers = req.Numbers, Total = req.Numbers.Sum() });
     host.Commands.Handle("print", IpcSerializers.Utf8String,
         (string text, IpcCommandContext ctx) => Console.WriteLine($"[host] command from '{ctx.Session.PeerAppName}': {text}"));
 
@@ -96,6 +100,9 @@ async Task RunClientAsync(IIpcTransport transport)
         timeout: TimeSpan.FromSeconds(5));
     Console.WriteLine($"[client] {reply.Status}: {(reply.IsSuccess ? reply.Value : reply.ErrorMessage)}");
 
+    IpcResult<SumRequest> sum = await client.Requests.SendAsync("sum", new SumRequest { Numbers = new[] { 1, 2, 3, 4 } }, SumJson, SumJson);
+    Console.WriteLine($"[client] sum: {(sum.IsSuccess ? sum.Value.Total.ToString(System.Globalization.CultureInfo.InvariantCulture) : sum.ToString())}");
+
     IpcResult ack = await client.Commands.SendAsync("print", "hi from the client", IpcSerializers.Utf8String, requireAck: true);
     Console.WriteLine($"[client] command acknowledged: {ack.Status}");
 
@@ -119,6 +126,18 @@ async Task RunClientAsync(IIpcTransport transport)
     File.Delete(upload);
 
     await client.DisconnectAsync();
+}
+
+sealed class SumRequest
+{
+    public int[] Numbers { get; set; } = Array.Empty<int>();
+
+    public int Total { get; set; }
+}
+
+[System.Text.Json.Serialization.JsonSerializable(typeof(SumRequest))]
+sealed partial class SampleJson : System.Text.Json.Serialization.JsonSerializerContext
+{
 }
 
 sealed class ConsoleLogger : IIpcLogger

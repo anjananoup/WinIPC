@@ -10,5 +10,6 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\WinIPC.Core\WinIPC.Core.csproj" />
     <ProjectReference Include="..\..\src\WinIPC.Windows\WinIPC.Windows.csproj" />
+    <ProjectReference Include="..\..\src\WinIPC.Serialization.SystemTextJson\WinIPC.Serialization.SystemTextJson.csproj" />
   </ItemGroup>
 </Project>

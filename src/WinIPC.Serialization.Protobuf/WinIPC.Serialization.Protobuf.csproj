@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>WinIPC</RootNamespace>
+    <Description>Protocol Buffers (Google.Protobuf) serializers for WinIPC, using generated message parsers.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\WinIPC.Abstractions\WinIPC.Abstractions.csproj" />
+    <PackageReference Include="Google.Protobuf" />
+  </ItemGroup>
+</Project>

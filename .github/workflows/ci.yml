@@ -42,6 +42,7 @@ jobs:
           if (-not ($output -match 'named pipes')) { throw "The demo did not use named pipes." }
           if (-not ($output -match '\[client\] Success: echo from host')) { throw "The request did not round-trip." }
           if (-not ($output -match 'command acknowledged: Success')) { throw "The command was not acknowledged." }
+          if (-not ($output -match '\[client\] sum: 10')) { throw "The JSON request did not round-trip." }
 
       - name: Pack
         run: dotnet pack WinIPC.sln -c Release --no-build -o artifacts/packages
@@ -76,3 +77,4 @@ jobs:
           echo "$output"
           echo "$output" | grep -q '\[client\] Success: echo from host'
           echo "$output" | grep -q 'command acknowledged: Success'
+          echo "$output" | grep -q '\[client\] sum: 10'
