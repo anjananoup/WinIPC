@@ -138,18 +138,18 @@ public class PipeSecurityTests
 
     // TEMP diagnostic
     [WindowsTheory]
-    [InlineData("D:P(A;;GA;;;{self})S:(ML;;NWNR;;;LW)")]
-    [InlineData("D:P(A;;GA;;;{self})(A;;0x12019b;;;S-1-15-2-1)S:(ML;;NWNR;;;LW)")]
-    [InlineData("D:P(A;;GA;;;{self})(A;;0x12019b;;;IU)S:(ML;;NWNR;;;LW)")]
-    [InlineData("D:P(A;;GA;;;{self})(A;;0x12019b;;;AC)S:(ML;;NWNR;;;LW)")]
-    [InlineData("D:P(A;;GA;;;{self})(A;;0x12019b;;;S-1-15-3-1)S:(ML;;NWNR;;;LW)")]
-    [InlineData("D:P(A;;GA;;;{self})(A;;GA;;;S-1-15-2-1)S:(ML;;NWNR;;;LW)")]
+    [InlineData("D:P(D;;GA;;;NU)(A;;GA;;;{self})(A;;0x12019b;;;S-1-15-2-2180570936-3062785746-3995904878-2516963552-3720946725-2849745744-877941026)S:(ML;;NWNR;;;LW)")]
+    [InlineData("D:P(A;;GA;;;{self})(A;;0x12019b;;;S-1-15-2-2180570936-3062785746-3995904878-2516963552-3720946725-2849745744-877941026)S:(ML;;NWNR;;;LW)")]
+    [InlineData("D:P(D;;GA;;;NU)(A;;GA;;;{self})(A;;0x12019b;;;S-1-15-2-1)S:(ML;;NWNR;;;LW)")]
+    [InlineData("D:P(D;;GA;;;NU)(A;;GA;;;{self})S:(ML;;NWNR;;;LW)")]
+    [InlineData("D:P(D;;GA;;;NU)(A;;GA;;;{self})(A;;0x12019b;;;IU)S:(ML;;NWNR;;;LW)")]
     public async Task Diag_low_probe(string template)
     {
         string name = NewPipeName();
         using IpcHost host = await StartHostAsync(name, PipeAccess.Sddl(template.Replace("{self}", SelfSid())));
         int error = LowIntegrityProbe.TryOpen(name);
         Assert.True(error == 0, $"DIAG error {error} for {template}");
+        Assert.True(false, "DIAGOK " + template);
     }
 
     [WindowsFact]
