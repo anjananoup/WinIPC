@@ -57,6 +57,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     private long _nextCorrelationId;
     private long _sendSequence;
     private long _receiveSequence;
+    private long _bufferedInbound; // bytes of received request and command payloads still held; see MaxBufferedInboundBytes
     private long _lastReceivedMs;
     private long _lastSentMs;
     private int _peerMaxMessageSize;
@@ -843,7 +844,13 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         {
             byte[] bytes = FrameCodec.Encode(frame.Kind, frame.Flags, ++_sendSequence, frame.CorrelationId, frame.TimeoutMs, frame.Action, frame.Payload, _mac);
             await _stream.WriteAsync(bytes, 0, bytes.Length, _lifetime.Token).ConfigureAwait(false);
-            await _stream.FlushAsync(_lifetime.Token).ConfigureAwait(false);
+
+            // Flush once a burst is written, not after every frame (each queued frame releases the signal once).
+            if (_writeSignal.CurrentCount == 0)
+            {
+                await _stream.FlushAsync(_lifetime.Token).ConfigureAwait(false);
+            }
+
             Volatile.Write(ref _lastSentMs, MonotonicClock.NowMs);
             frame.Written?.TrySetResult(true);
         }
@@ -893,6 +900,37 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
 #pragma warning restore CA1031
         {
             _logger.Write(IpcLogLevel.Error, IpcEventIds.CommandHandlerFailed, $"Command handler for '{command.Frame.Action}' failed.", ex);
+        }
+        finally
+        {
+            ReleaseInbound(command.Frame.PayloadLength);
+        }
+    }
+
+    private long BufferedInboundLimit => Math.Max(_options.MaxBufferedInboundBytes, _options.MaxMessageSize);
+
+    /// <summary>Counts a received payload against <see cref="IpcOptions.MaxBufferedInboundBytes"/>. False when it doesn't fit.</summary>
+    private bool TryReserveInbound(int bytes)
+    {
+        if (bytes == 0)
+        {
+            return true;
+        }
+
+        if (Interlocked.Add(ref _bufferedInbound, bytes) > BufferedInboundLimit)
+        {
+            Interlocked.Add(ref _bufferedInbound, -bytes);
+            return false;
+        }
+
+        return true;
+    }
+
+    private void ReleaseInbound(int bytes)
+    {
+        if (bytes != 0)
+        {
+            Interlocked.Add(ref _bufferedInbound, -bytes);
         }
     }
 
@@ -956,10 +994,19 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
             return;
         }
 
+        if (!TryReserveInbound(frame.PayloadLength))
+        {
+            _requestSlots.Release();
+            _logger.Write(IpcLogLevel.Warning, IpcEventIds.RequestRejectedBusy, $"Rejected '{frame.Action}' from {Peer}: more than {BufferedInboundLimit} bytes of request and command data are already held.");
+            SendResult(FrameKind.Response, frame.CorrelationId, ResultCodec.EncodeFailure(IpcStatus.Busy, IpcErrorCodes.None, "Too much request data is waiting to be handled."));
+            return;
+        }
+
         var inbound = new InboundRequest(CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token));
         if (!_inbound.TryAdd(frame.CorrelationId, inbound))
         {
             inbound.Dispose();
+            ReleaseInbound(frame.PayloadLength);
             _requestSlots.Release();
             throw new IpcProtocolViolationException($"Duplicate request id {frame.CorrelationId}.");
         }
@@ -1023,6 +1070,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         {
             _inbound.TryRemove(frame.CorrelationId, out _);
             inbound.Dispose();
+            ReleaseInbound(frame.PayloadLength);
             _requestSlots.Release();
         }
 
@@ -1053,8 +1101,20 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
             return;
         }
 
+        if (!TryReserveInbound(frame.PayloadLength))
+        {
+            _logger.Write(IpcLogLevel.Warning, IpcEventIds.CommandHandlerFailed, $"Dropped command '{frame.Action}' from {Peer}: more than {BufferedInboundLimit} bytes of request and command data are already held.");
+            if (ack)
+            {
+                SendResult(FrameKind.CommandAck, frame.CorrelationId, ResultCodec.EncodeFailure(IpcStatus.Busy, IpcErrorCodes.None, "Too much command data is waiting to be handled."));
+            }
+
+            return;
+        }
+
         if (!_commandQueue.Writer.TryWrite(new QueuedCommand(frame, entry)))
         {
+            ReleaseInbound(frame.PayloadLength);
             _logger.Write(IpcLogLevel.Warning, IpcEventIds.CommandHandlerFailed, $"Dropped command '{frame.Action}' from {Peer}: {_options.MaxQueuedCommands} commands already queued.");
             if (ack)
             {

@@ -42,6 +42,14 @@ public class IpcOptions
     /// <summary>The most received commands waiting to be handled per session. Extra commands are dropped (and acknowledged as <see cref="IpcStatus.Busy"/>). Default 1024.</summary>
     public int MaxQueuedCommands { get; set; } = 1024;
 
+    /// <summary>
+    /// The most bytes of received Request and Command payloads one session may hold at once: requests whose handlers are
+    /// running and commands waiting or running. A request or command that would go over gets <see cref="IpcStatus.Busy"/>,
+    /// so one peer can't make this process buffer gigabytes (1024 queued commands of 4 MB each would be 4 GB). Default 64 MB.
+    /// Never less than <see cref="MaxMessageSize"/>, so one message of the largest size is always accepted.
+    /// </summary>
+    public long MaxBufferedInboundBytes { get; set; } = 64L * 1024 * 1024;
+
     /// <summary>The most outgoing frames waiting to be written per session before senders wait. Default 1024.</summary>
     public int MaxQueuedOutgoingFrames { get; set; } = 1024;
 
@@ -117,9 +125,9 @@ public class IpcOptions
             throw new ArgumentException("MaxChunksInFlight must be between 1 and 64, and MaxConcurrentIncomingStreams at least 1.");
         }
 
-        if (MaxConcurrentRequests < 1 || MaxQueuedCommands < 1 || MaxQueuedOutgoingFrames < 1 || MaxQueuedReceivedEvents < 1)
+        if (MaxConcurrentRequests < 1 || MaxQueuedCommands < 1 || MaxQueuedOutgoingFrames < 1 || MaxQueuedReceivedEvents < 1 || MaxBufferedInboundBytes < 1)
         {
-            throw new ArgumentException("Queue and concurrency limits must be at least 1.");
+            throw new ArgumentException("Queue, buffer and concurrency limits must be at least 1.");
         }
     }
 

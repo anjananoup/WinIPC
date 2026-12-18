@@ -113,6 +113,72 @@ public class NamedPipeTests
         Assert.Equal(IpcDisconnectReason.RemoteClose, await disconnected.Task.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
+    [WindowsFact]
+    public async Task A_rejected_client_receives_the_reason_before_the_pipe_closes()
+    {
+        // The host writes its refusal and closes at once; the client must still read the refusal.
+        string name = NewPipeName();
+        using IpcHost host = new IpcHostBuilder(name).UseNamedPipes().AllowApps(r => r.Package("Contoso.Agent_8wekyb3d8bbwe")).Build();
+        await host.StartAsync();
+
+        for (int i = 0; i < 20; i++)
+        {
+            using IpcClient client = new IpcClientBuilder(name).UseNamedPipes().Build();
+            IpcHandshakeException ex = await Assert.ThrowsAsync<IpcHandshakeException>(() => client.ConnectAsync());
+            Assert.Contains("not allowed", ex.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [WindowsFact]
+    public async Task Frames_written_just_before_a_close_still_arrive()
+    {
+        string name = NewPipeName();
+        using IpcHost host = new IpcHostBuilder(name).UseNamedPipes().Build();
+        host.Commands.Handle("bye", Str, (string text, IpcCommandContext ctx) => { _ = ctx.Session.CloseAsync(); });
+        await host.StartAsync();
+
+        for (int i = 0; i < 20; i++)
+        {
+            using IpcClient client = new IpcClientBuilder(name).UseNamedPipes().Build();
+            var reason = new TaskCompletionSource<IpcDisconnectReason>(TaskCreationOptions.RunContinuationsAsynchronously);
+            client.Disconnected += (_, e) => reason.TrySetResult(e.Reason);
+            await client.ConnectAsync();
+            await client.Commands.SendAsync("bye", "now", Str);
+
+            // Goodbye is the host's last frame; the client sees a clean close, not a broken pipe.
+            Assert.Equal(IpcDisconnectReason.RemoteClose, await reason.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+    }
+
+    [WindowsFact]
+    public async Task Many_small_frames_flow_without_a_round_trip_each()
+    {
+        // Regression: a flush after every frame made each pipe write wait for the reader (about 16k frames/s per session).
+        string name = NewPipeName();
+        using IpcHost host = new IpcHostBuilder(name).UseNamedPipes().Build();
+        int received = 0;
+        var all = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Commands.Handle("n", Str, (string _, IpcCommandContext _) =>
+        {
+            if (System.Threading.Interlocked.Increment(ref received) == 50_000)
+            {
+                all.TrySetResult(true);
+            }
+        });
+        await host.StartAsync();
+
+        using IpcClient client = new IpcClientBuilder(name).UseNamedPipes().Configure(o => o.MaxQueuedOutgoingFrames = 100_000).Build();
+        await client.ConnectAsync();
+        var watch = Stopwatch.StartNew();
+        for (int i = 0; i < 50_000; i++)
+        {
+            await client.Commands.SendAsync("n", "x", Str);
+        }
+
+        await all.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(10), $"50k commands took {watch.Elapsed}.");
+    }
+
     [Fact]
     public void Named_pipes_report_PlatformNotSupported_off_Windows()
     {

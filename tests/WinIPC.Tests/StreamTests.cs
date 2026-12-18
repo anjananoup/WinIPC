@@ -162,6 +162,11 @@ public sealed class StreamTests : IDisposable
     [InlineData("..", "file")]
     [InlineData("", "file")]
     [InlineData("\u0001\u0002", "__")]
+    [InlineData("CONIN$", "_CONIN$")]
+    [InlineData("conout$.txt", "_conout$.txt")]
+    [InlineData("COM\u00B9.txt", "_COM\u00B9.txt")]
+    [InlineData("lpt0", "_lpt0")]
+    [InlineData("COM10.txt", "COM10.txt")]
     public void File_names_are_sanitized(string raw, string expected) => Assert.Equal(expected, FileNames.Sanitize(raw));
 
     [Fact]
@@ -170,6 +175,29 @@ public sealed class StreamTests : IDisposable
         string name = FileNames.Sanitize(new string('a', 500) + ".pdf");
         Assert.Equal(200, name.Length);
         Assert.EndsWith(".pdf", name, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Truncation_never_splits_a_character()
+    {
+        for (int prefix = 190; prefix < 200; prefix++)
+        {
+            string name = FileNames.Sanitize(new string('a', prefix) + string.Concat(Enumerable.Repeat("\U0001F642", 20)) + ".txt");
+            Assert.True(name.Length <= 200);
+            Assert.EndsWith(".txt", name, StringComparison.Ordinal);
+            for (int i = 0; i < name.Length; i++)
+            {
+                if (char.IsHighSurrogate(name[i]))
+                {
+                    Assert.True(i + 1 < name.Length && char.IsLowSurrogate(name[i + 1]), $"lone high surrogate at {i} with prefix {prefix}");
+                    i++; // skip the low half of the pair
+                }
+                else
+                {
+                    Assert.False(char.IsLowSurrogate(name[i]), $"lone low surrogate at {i} with prefix {prefix}");
+                }
+            }
+        }
     }
 
     [Fact]
