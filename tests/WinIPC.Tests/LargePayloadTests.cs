@@ -200,11 +200,13 @@ public class LargePayloadTests
         using (host)
         using (client)
         {
-            Assert.Equal(expected, ((IpcSession)client.Session!).Integrity);
-            Assert.Equal(expected, ((IpcSession)host.Sessions.Single()).Integrity);
             byte[] body = RandomBytes(200_000, 7);
             IpcResult<byte[]> echoed = await client.Requests.SendAsync("echo", body, IpcSerializers.Bytes, IpcSerializers.Bytes);
             Assert.Equal(body, echoed.Value);
+
+            // After a request has been answered, the host's session surely exists.
+            Assert.Equal(expected, ((IpcSession)client.Session!).Integrity);
+            Assert.Equal(expected, ((IpcSession)host.Sessions.Single()).Integrity);
         }
     }
 
