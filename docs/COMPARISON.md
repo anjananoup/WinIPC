@@ -14,7 +14,7 @@ Where a claim is a judgement rather than a measurement, it says so. Corrections 
 
 | Library | Version | Model | License |
 |---|---|---|---|
-| **WinIPC** | 1.0.0-rc.2 | Request, Command, Event (pub/sub), file Stream; host and client | *not yet chosen* |
+| **WinIPC** | 1.0.0-rc.2 | Request, Command, Event (pub/sub), file Stream; host and client | MIT |
 | [H.Pipes](https://github.com/HavenDV/H.Pipes) | 15.0.0 | Typed messages over a pipe; server with many clients | MIT |
 | [StreamJsonRpc](https://github.com/microsoft/vs-streamjsonrpc) | 2.26.154 | JSON-RPC 2.0 over any stream, calls both ways | MIT |
 | [GrpcDotNetNamedPipes](https://github.com/cyanfish/grpc-dotnet-namedpipes) | 3.1.0 | gRPC (unary and streaming) over named pipes, without ASP.NET Core | Apache-2.0 |
@@ -113,4 +113,4 @@ Not shown in the table: WinIPC's file streams move 400–550 MB/s over pipes wit
 **Improvements this comparison points to for WinIPC:**
 1. ~~A pooled, copy-free request path for large payloads, plus a faster MAC option~~: done in rc.2 (pooled buffers, no-copy writes, AES-GCM tags). A serializer API that writes into pooled buffers would remove the last two copies.
 2. Typed proxies through the planned source generator.
-3. A license before the 1.0 release.
+3. ~~A license before the 1.0 release~~: MIT.

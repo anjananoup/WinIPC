@@ -2,6 +2,8 @@
 
 ## 1.0.0-rc.2
 
+**Open source under the MIT License.** The packages carry the license expression, the README and the repository link.
+
 **Faster large messages.** Echoing 1 MB over named pipes takes about 2 ms instead of 5 ms with the default settings (see docs/BENCHMARKS.md and docs/COMPARISON.md).
 
 - New `IpcMessageIntegrity.AesGcm`: AES-256-GCM frame tags, about 15× faster to compute than HMAC-SHA256 on CPUs with AES instructions (.NET 8 build only).
