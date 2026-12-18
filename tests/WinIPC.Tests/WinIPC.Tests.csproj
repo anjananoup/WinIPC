@@ -17,5 +17,8 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\WinIPC.Core\WinIPC.Core.csproj" />
     <ProjectReference Include="..\..\src\WinIPC.Windows\WinIPC.Windows.csproj" />
+    <ProjectReference Include="..\..\src\WinIPC.Serialization.SystemTextJson\WinIPC.Serialization.SystemTextJson.csproj" />
+    <ProjectReference Include="..\..\src\WinIPC.Serialization.Protobuf\WinIPC.Serialization.Protobuf.csproj" />
+    <ProjectReference Include="..\..\src\WinIPC.Extensions.Logging\WinIPC.Extensions.Logging.csproj" />
   </ItemGroup>
 </Project>

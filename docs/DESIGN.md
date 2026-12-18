@@ -70,7 +70,7 @@ src/
   WinIPC.Core                framing, protocol, sessions, dispatcher, broadcast hub, stream engine
   WinIPC.Windows             P/Invoke: pipes, tokens, package identity, WinVerifyTrust, process info
   WinIPC.Serialization.Protobuf / .SystemTextJson   (source-gen adapters; MessagePack in v2)
-  WinIPC.Logging.Extensions  Microsoft.Extensions.Logging adapter
+  WinIPC.Extensions.Logging  Microsoft.Extensions.Logging adapter
   WinIPC.Generators          (v2) typed handler and client source generator
 tests/
   WinIPC.Tests               unit tests (in-memory transport)
@@ -443,6 +443,17 @@ public interface IIpcLogger
 }
 ```
 The default is `NullIpcLogger`, so there's no dependency. Payload contents are never logged unless the caller turns that on.
+
+### 9.2 Adapters (as implemented, Phase 6)
+Each adapter is its own package, so the core keeps no third-party dependencies.
+
+| Package | API | Notes |
+|---|---|---|
+| `WinIPC.Serialization.SystemTextJson` | `IpcJson.Serializer(MyJsonContext.Default.Order)` | Takes a source-generated `JsonTypeInfo<T>`. There is no overload that takes plain `JsonSerializerOptions`, so reflection-based JSON can't slip in. |
+| `WinIPC.Serialization.Protobuf` | `IpcProtobuf.Serializer(Order.Parser)` | Uses the generated `MessageParser<T>`. A null message throws. |
+| `WinIPC.Extensions.Logging` | `builder.UseMicrosoftLogging(loggerFactory)` or `new IpcMicrosoftLogger(ilogger)` | Category `WinIPC`. Levels map one to one, and the library's event ID becomes the `EventId`. Exceptions thrown by a logging provider are swallowed. |
+
+A serializer that throws on receive becomes `IpcErrorCodes.InvalidPayload`, as with the built-in serializers. The echo sample uses the JSON adapter, and CI publishes it with Native AOT and warnings treated as errors, which covers the "zero trim and AOT warnings" exit criterion.
 
 ---
 

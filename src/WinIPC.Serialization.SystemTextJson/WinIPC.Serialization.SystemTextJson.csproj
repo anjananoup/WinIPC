@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>WinIPC</RootNamespace>
+    <Description>System.Text.Json serializers for WinIPC, built from source-generated JsonTypeInfo so they work with trimming and Native AOT.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\WinIPC.Abstractions\WinIPC.Abstractions.csproj" />
+    <PackageReference Include="System.Text.Json" />
+  </ItemGroup>
+</Project>
