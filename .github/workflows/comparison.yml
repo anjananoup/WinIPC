@@ -1,0 +1,29 @@
+name: IPC comparison
+
+# Head-to-head benchmark against other .NET IPC libraries over real named pipes.
+# Separate from CI: it pulls in third-party packages and takes a few minutes.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "benchmarks/WinIPC.Comparison/**"
+      - ".github/workflows/comparison.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Named pipes on Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Build
+        run: dotnet build benchmarks/WinIPC.Comparison -c Release
+      - name: Run 1
+        run: dotnet run --project benchmarks/WinIPC.Comparison -c Release --no-build
+      - name: Run 2
+        run: dotnet run --project benchmarks/WinIPC.Comparison -c Release --no-build
