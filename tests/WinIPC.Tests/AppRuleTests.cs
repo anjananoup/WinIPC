@@ -62,6 +62,9 @@ public class AppRuleTests
     [InlineData(@"C:\Program Files\Contoso\tool.exe", @"c:\program files\contoso\TOOL.EXE", true)]
     [InlineData(@"C:\Program Files\Contoso\*.exe", @"C:\Program Files\Contoso\agent.exe", true)]
     [InlineData(@"C:\Program Files\Contoso\tool.exe", @"C:\Users\x\tool.exe", false)]
+    [InlineData(@"C:\Program Files\Contoso\*", @"C:\Program Files\Contoso\sub\evil.exe", false)]
+    [InlineData(@"C:\Program Files\*\tool.exe", @"C:\Program Files\Contoso\tool.exe", true)]
+    [InlineData(@"C:\Program Files\*\tool.exe", @"C:\Program Files\a\b\tool.exe", false)]
     [InlineData(@"C:\Program Files\Contoso\tool.exe", @"C:\Program Files\Contoso\tool.exe.bak", false)]
     [InlineData(@"C:\Program Files\Contoso\tool.exe", null, false)]
     public void Executable_matches_paths(string pattern, string? path, bool expected)

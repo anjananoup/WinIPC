@@ -193,7 +193,7 @@ Where the rules are enforced:
 - `IpcHost.UpdateAllowedApps(...)` / `UpdatePeerValidator(...)` re-check live sessions: peers no longer allowed are closed with `AccessRevoked`, the rest get their new permissions. A session that was mid-handshake during the update is re-checked as it joins.
 - Permissions: `options.Security.RequirePermission("files.*", "files")`. Checked before the handler lookup, so peers can't probe which actions exist (`Denied`, `PermissionDenied` 7002). No peer rules means every permission.
 
-Limits: rules on a path are only as strong as the folder's permissions (a user who can write there can rename a running exe and drop another file in its place), so pair `Executable` with `SignedBy` or `WithSha256`. Catalog-signed system files have no embedded signature and read as unsigned.
+Wildcards: `*` matches within one folder level. Limits: rules on a path are only as strong as the folder's permissions (a user who can write there can rename a running exe and drop another file in its place), so pair `Executable` with `SignedBy` or `WithSha256`. Catalog-signed system files have no embedded signature and read as unsigned.
 
 **Clients check the host the same way** through `TrustedHosts(...)` with `GetNamedPipeServerProcessId`, and also the pipe owner SID when the host is a service.
 

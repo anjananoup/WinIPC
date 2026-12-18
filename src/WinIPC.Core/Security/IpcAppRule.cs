@@ -49,7 +49,7 @@ public sealed class IpcAppRule
     }
 
     /// <summary>
-    /// Matches an executable by its full path. <c>*</c> wildcards are allowed and environment variables such as
+    /// Matches an executable by its full path. <c>*</c> matches within one folder level, and environment variables such as
     /// <c>%ProgramFiles%</c> are expanded. Case-insensitive. A path alone proves little if non-admins can write to the
     /// folder; combine it with <see cref="WithSha256"/> or <see cref="SignedBy"/>.
     /// </summary>
@@ -218,7 +218,10 @@ public sealed class IpcAppRule
     }
 }
 
-/// <summary>Case-insensitive wildcard matching where <c>*</c> matches any run of characters (including path separators).</summary>
+/// <summary>
+/// Case-insensitive wildcard matching. <c>*</c> matches any run of characters except path separators, so
+/// <c>C:\Apps\*.exe</c> doesn't match files in subfolders.
+/// </summary>
 internal static class Glob
 {
     public static bool IsMatch(string pattern, string text)
@@ -240,7 +243,7 @@ internal static class Glob
                 star = p++;
                 mark = t;
             }
-            else if (star >= 0)
+            else if (star >= 0 && text[mark] != '\\' && text[mark] != '/')
             {
                 p = star + 1;
                 t = ++mark;
