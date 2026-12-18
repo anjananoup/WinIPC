@@ -11,7 +11,8 @@
     <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="8.0.3" />
 
     <!-- source generator (compile-time only) -->
-    <PackageVersion Include="Microsoft.CodeAnalysis.CSharp" Version="4.8.0" />
+    <!-- 4.3.1 is the oldest Roslyn with ForAttributeWithMetadataName: the generator loads in the .NET 6.0.400+ SDK and VS 2022 17.3+. -->
+    <PackageVersion Include="Microsoft.CodeAnalysis.CSharp" Version="4.3.1" />
     <PackageVersion Include="Microsoft.CodeAnalysis.Analyzers" Version="3.3.4" />
 
     <!-- tests -->
