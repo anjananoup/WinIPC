@@ -9,7 +9,7 @@
     <Authors>WinIPC contributors</Authors>
     <RepositoryUrl>https://github.com/anjananoup/WinIPC</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
-    <VersionPrefix>0.1.0</VersionPrefix>
-    <VersionSuffix>alpha</VersionSuffix>
+    <VersionPrefix>1.0.0</VersionPrefix>
+    <VersionSuffix>rc.1</VersionSuffix>
   </PropertyGroup>
 </Project>

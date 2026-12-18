@@ -169,10 +169,21 @@ public class NamedPipeTests
 
         using IpcClient client = new IpcClientBuilder(name).UseNamedPipes().Configure(o => o.MaxQueuedOutgoingFrames = 100_000).Build();
         await client.ConnectAsync();
+        // Many sends in flight, as a busy app has: queued frames share pipe writes. (One awaited send at a time measures the
+        // latency of a single pipe write instead, which this test doesn't cover.)
         var watch = Stopwatch.StartNew();
-        for (int i = 0; i < 50_000; i++)
+        for (int batch = 0; batch < 50; batch++)
         {
-            await client.Commands.SendAsync("n", "x", Str);
+            var sends = new Task<IpcResult>[1000];
+            for (int i = 0; i < sends.Length; i++)
+            {
+                sends[i] = client.Commands.SendAsync("n", "x", Str);
+            }
+
+            foreach (IpcResult r in await Task.WhenAll(sends))
+            {
+                Assert.True(r.IsSuccess, r.ToString());
+            }
         }
 
         await all.Task.WaitAsync(TimeSpan.FromSeconds(30));

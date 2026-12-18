@@ -192,6 +192,7 @@ internal static class Benchmarks
         var cw = Stopwatch.StartNew();
         int received = 0;
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        pair.Host.Commands.Handle("cmd2", IpcSerializers.Bytes, (byte[] _, IpcCommandContext _) => { });
         pair.Host.Commands.Handle("cmd", IpcSerializers.Bytes, (byte[] _, IpcCommandContext _) =>
         {
             if (Interlocked.Increment(ref received) == commands)
@@ -199,14 +200,32 @@ internal static class Benchmarks
                 done.TrySetResult();
             }
         });
-        for (int i = 0; i < commands; i++)
+        // 256 sends in flight at a time. A send completes once its frame is written, so awaiting one send at a time would
+        // measure the latency of a single write instead (see the serial line below).
+        var sends = new Task<IpcResult>[256];
+        for (int sent = 0; sent < commands; sent += sends.Length)
         {
-            await pair.Client.Commands.SendAsync("cmd", body, IpcSerializers.Bytes);
+            for (int i = 0; i < sends.Length; i++)
+            {
+                sends[i] = pair.Client.Commands.SendAsync("cmd", body, IpcSerializers.Bytes);
+            }
+
+            await Task.WhenAll(sends);
         }
 
         await done.Task.WaitAsync(TimeSpan.FromMinutes(2));
         cw.Stop();
-        Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"  commands (no ack): {commands / cw.Elapsed.TotalSeconds,9:F0} msg/s"));
+        Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"  commands (no ack, 256 in flight): {commands / cw.Elapsed.TotalSeconds,9:F0} msg/s"));
+
+        const int serial = 20_000;
+        var sw = Stopwatch.StartNew();
+        for (int i = 0; i < serial; i++)
+        {
+            await pair.Client.Commands.SendAsync("cmd2", body, IpcSerializers.Bytes);
+        }
+
+        sw.Stop();
+        Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"  commands (no ack, one at a time): {serial / sw.Elapsed.TotalSeconds,9:F0} msg/s ({sw.Elapsed.TotalMilliseconds * 1000 / serial:F1} µs per send)"));
     }
 
     public static async Task EventsAsync(Settings settings)
