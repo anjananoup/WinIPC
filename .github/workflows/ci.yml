@@ -73,11 +73,14 @@ jobs:
           path: artifacts/packages/*.nupkg
 
   reproducible:
-    name: Rebuild on Linux gives the same DLLs
+    name: Rebuild in another folder gives the same DLLs
     needs: windows
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
+      # A different checkout folder than the windows job, so a local path that leaked into a DLL would show up.
       - uses: actions/checkout@v4
+        with:
+          path: rebuild
 
       - uses: actions/setup-dotnet@v4
         with:
@@ -86,15 +89,17 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: packages
-          path: artifacts/windows
+          path: from-ci
 
-      - name: Pack on Linux
+      - name: Pack again from a clean checkout
+        working-directory: rebuild
         run: |
           dotnet --version
-          dotnet pack WinIPC.sln -c Release -o artifacts/linux
+          dotnet pack WinIPC.sln -c Release -o ../rebuilt
 
-      - name: Compare with the Windows packages
-        run: build/compare-packages.sh artifacts/windows artifacts/linux
+      - name: Compare with the windows job's packages
+        shell: pwsh
+        run: ./rebuild/build/Compare-Packages.ps1 from-ci rebuilt
 
   linux:
     name: Linux (core tests, Native AOT)

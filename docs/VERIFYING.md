@@ -6,7 +6,7 @@ This page explains how to check that a WinIPC package was built from this reposi
 |---|---|---|
 | **Build provenance** | `gh attestation verify` on the `.nupkg` (§1) | GitHub built this file from a named commit with `release.yml` in this repository. The record is signed and logged in a public transparency log |
 | **Source Link and embedded symbols** | `dotnet-validate`, or step into the code in a debugger (§2) | Every DLL points at the exact commit on GitHub, and its debug symbols are inside it |
-| **Reproducible build** | Rebuild the same commit and compare the DLLs (§3) | The DLLs come from that source and nothing else. CI does this on every change, rebuilding the Windows packages on Linux |
+| **Reproducible build** | Rebuild the same commit and compare the DLLs (§3) | The DLLs come from that source and nothing else. CI does this on every change, rebuilding in a second folder |
 | **NuGet signature** | `dotnet nuget verify` (§4) | The package came through nuget.org unchanged |
 
 ## 1. Build provenance
@@ -34,8 +34,8 @@ The command succeeds only if the file's SHA-256 matches an attestation made by t
 1. Verify the attested package from the release run.
 2. Compare the DLLs inside the two packages:
 
-```sh
-build/compare-packages.sh from-nuget/ from-release/
+```powershell
+pwsh build/Compare-Packages.ps1 from-nuget from-release
 ```
 
 ## 2. Source Link and embedded symbols
@@ -58,23 +58,24 @@ It reports Source Link, deterministic build and compiler flags. CI runs this on 
 
 ## 3. Rebuilding a package yourself
 
-Rebuild the commit named in the attestation and compare the DLLs:
+Rebuild the commit named in the attestation, on Windows, and compare the DLLs:
 
-```sh
+```powershell
 git clone https://github.com/anjananoup/WinIPC.git
 cd WinIPC
 git checkout <commit>
 dotnet pack WinIPC.sln -c Release -o mine -p:ContinuousIntegrationBuild=true
-build/compare-packages.sh path/to/downloaded-packages mine
+pwsh build/Compare-Packages.ps1 path\to\downloaded-packages mine
 ```
 
-Three things have to match:
+Four things have to match:
 
 - **The .NET SDK version.** The compiler version is recorded in the symbols. The release run writes the version it used to `SDK-VERSION.txt` in the artifact. Install that SDK, or pin it with a `global.json`.
 - **The repository URL.** Source Link embeds the `origin` remote, so clone from `https://github.com/anjananoup/WinIPC.git` (or `git remote set-url origin` to it).
 - **A clean build.** Start from a fresh clone, or run `git clean -fdx` first, so no file from an earlier build is reused.
+- **Windows.** Packages are built on Windows. A Linux build compiles the same code, but the files MSBuild generates (assembly attributes, global usings) get Windows line endings on Windows, and they are part of the embedded symbols, so the DLL bytes differ.
 
-The operating system doesn't matter. `.gitattributes` checks every source file out with LF line endings, so Windows and Linux compile the same bytes. The **Rebuild on Linux gives the same DLLs** job in CI proves this on every change: it rebuilds on Linux and compares with the Windows job's packages.
+The checkout folder, your user name and your git settings don't matter. `.gitattributes` checks every source file out with LF line endings whatever `core.autocrlf` says, and `ContinuousIntegrationBuild` replaces local paths with `/_/`. The **Rebuild in another folder gives the same DLLs** job in CI proves this on every change. It checks the same commit out into a second folder on a fresh Windows runner, packs it, and compares the result with the main Windows job's packages.
 
 ## 4. NuGet signatures
 
