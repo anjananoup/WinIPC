@@ -50,10 +50,21 @@ foreach (ISubject subject in subjects.Where(s => only is null || s.Name.Contains
     try
     {
         await subject.StartAsync("cmp-" + Guid.NewGuid().ToString("N")[..12]);
-        (double p50, double p99) small = await Latency(subject, 1024, 5000);
-        (double p50, double _) medium = await Latency(subject, 64 * 1024, 1000);
-        (double p50, double _) large = await Latency(subject, 1024 * 1024, 100);
-        string throughput = subject.SupportsConcurrency ? Rate(await Throughput(subject)) : "n/a (one call at a time)";
+
+        // Two full passes; the second is reported. The first lets the JIT, the thread pool and the OS settle, so the
+        // library measured first in the process isn't at a disadvantage.
+        (double p50, double p99) small = default;
+        (double p50, double _) medium = default;
+        (double p50, double _) large = default;
+        string throughput = "n/a (one call at a time)";
+        for (int pass = 0; pass < 2; pass++)
+        {
+            small = await Latency(subject, 1024, 5000);
+            medium = await Latency(subject, 64 * 1024, 1000);
+            large = await Latency(subject, 1024 * 1024, 100);
+            throughput = subject.SupportsConcurrency ? Rate(await Throughput(subject)) : throughput;
+        }
+
         Console.WriteLine($"| {subject.Name} | {subject.Setup} | {Us(small.p50)} | {Us(small.p99)} | {Us(medium.p50)} | {Us(large.p50)} | {throughput} |");
     }
     catch (Exception ex)
