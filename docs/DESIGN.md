@@ -59,7 +59,7 @@ v1 ships only what is needed for secure, AOT-safe IPC between Windows apps. Ever
 **Named pipes** are the only transport in v1. The pipe and client handles are created through P/Invoke so the library has full control over permissions, flags and the client's impersonation limit.
 
 Rejected options:
-- **gRPC:** heavy dependencies. GrpcDotNetNamedPipes shows it can host over pipes without ASP.NET Core, but its recent versions dropped netstandard2.0.
+- **gRPC:** heavy dependencies. GrpcDotNetNamedPipes shows it can host over pipes without ASP.NET Core, and its 3.1.0 package still targets netstandard2.0. See [COMPARISON.md](COMPARISON.md).
 - **WCF / CoreWCF:** not AOT-safe.
 - **Window messages:** no security and no data broadcast.
 - **Loopback TCP and mailslots:** no access control.
@@ -543,12 +543,14 @@ Planned for later phases (shape may change):
 
 ## 12. Existing NuGet libraries
 
+For measured performance and a full compatibility and security comparison, see [COMPARISON.md](COMPARISON.md).
+
 | Library | Strengths | Gaps for our requirements | What we take from it |
 |---|---|---|---|
 | **H.Pipes** | Popular, simple typed async wrapper; servers handle many clients | Older versions defaulted to BinaryFormatter; permissions in a separate package; no allowlist, message authentication, request timeouts or file transfer; AOT support not stated | Simple API and connection events |
 | **UiPath CoreIpc / UiPath.Ipc** | RPC with interface contracts and calls both ways; pipe client authentication; timeouts and cancellation | Built around interface RPC; AOT support not confirmed; no package allowlist, broadcast or file transfer | Timeout and cancellation design |
 | **StreamJsonRpc** (Microsoft) | Mature JSON-RPC over any stream; source-generated proxies; MessagePack formatter | Only partially NativeAOT-safe by its own docs; covers requests only | Source-generated typed clients |
-| **GrpcDotNetNamedPipes** | gRPC over pipes without ASP.NET Core; .NET Framework 4.6.2+ and .NET 5+ | Recent versions no longer list netstandard2.0; heavy gRPC and Protobuf stack; security limited to pipe permissions | Confirms pipes work well as an RPC transport |
+| **GrpcDotNetNamedPipes** | gRPC over pipes without ASP.NET Core; .NET Framework 4.6.2+ and .NET 5+ | Heavy gRPC and Protobuf stack; security limited to pipe permissions | Confirms pipes work well as an RPC transport |
 | **TinyIpc** | Broadcast bus with no server, on memory-mapped files | Small messages only; no identity, security, requests or files | Idea for broker-less broadcast |
 | **MessagePipe.Interprocess** (Cysharp) | Fast publish/subscribe and RPC | Built around DI; security not a focus | Publish/subscribe API design |
 

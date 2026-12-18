@@ -14,6 +14,7 @@ Documentation:
 - [docs/SECURITY.md](docs/SECURITY.md): threat model, known limits and the security review
 - [docs/PROTOCOL.md](docs/PROTOCOL.md): the wire protocol, byte by byte
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md): measured latency, throughput and file transfer speed
+- [docs/COMPARISON.md](docs/COMPARISON.md): comparison with H.Pipes, StreamJsonRpc, GrpcDotNetNamedPipes, ServiceWire and others
 
 ## Status
 

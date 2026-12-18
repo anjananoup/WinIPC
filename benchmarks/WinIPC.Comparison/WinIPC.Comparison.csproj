@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Head-to-head comparison with other .NET IPC libraries. Not part of WinIPC.sln: it pulls in third-party packages.
+       Run "dotnet run -c Release (project benchmarks/WinIPC.Comparison)" on Windows. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <AnalysisLevel>none</AnalysisLevel>
+    <EnableNETAnalyzers>false</EnableNETAnalyzers>
+    <NoWarn>$(NoWarn);CS1591;SYSLIB0011</NoWarn>
+    <ServerGarbageCollector>false</ServerGarbageCollector>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\WinIPC.Core\WinIPC.Core.csproj" />
+    <ProjectReference Include="..\..\src\WinIPC.Windows\WinIPC.Windows.csproj" />
+    <PackageReference Include="H.Pipes" Version="15.0.0" />
+    <PackageReference Include="H.Formatters.System.Text.Json" Version="15.0.0" />
+    <PackageReference Include="StreamJsonRpc" Version="2.26.154" />
+    <PackageReference Include="GrpcDotNetNamedPipes" Version="3.1.0" />
+    <PackageReference Include="ServiceWire" Version="7.0.0" />
+  </ItemGroup>
+</Project>
