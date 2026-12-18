@@ -15,6 +15,8 @@ public enum IpcDisconnectReason
     KeepAliveTimeout,
     /// <summary>The transport failed.</summary>
     TransportError,
+    /// <summary>The peer rules were updated and no longer allow the peer.</summary>
+    AccessRevoked,
 }
 
 /// <summary>Data for the event raised when a session ends.</summary>
@@ -49,4 +51,25 @@ public sealed class IpcSessionEventArgs : EventArgs
 
     /// <summary>The session.</summary>
     public IIpcSession Session { get; }
+}
+
+/// <summary>Data for the event raised when the host refuses a client that no peer rule allows.</summary>
+public sealed class IpcPeerRejectedEventArgs : EventArgs
+{
+    /// <summary>Creates the event data.</summary>
+    public IpcPeerRejectedEventArgs(IpcPeerInfo peer, string claimedAppName, string reason)
+    {
+        Peer = peer;
+        ClaimedAppName = claimedAppName;
+        Reason = reason;
+    }
+
+    /// <summary>The refused peer, with its OS identity.</summary>
+    public IpcPeerInfo Peer { get; }
+
+    /// <summary>The app name the peer sent (untrusted).</summary>
+    public string ClaimedAppName { get; }
+
+    /// <summary>Why no rule matched.</summary>
+    public string Reason { get; }
 }

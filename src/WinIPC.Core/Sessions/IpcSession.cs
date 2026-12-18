@@ -42,6 +42,9 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     private readonly byte[] _headerBuffer = new byte[FrameCodec.HeaderSize];
     private readonly int _maxQueuedControlFrames;
 
+    private IpcPeerCheck? _check;
+    private IpcPeerDecision? _decision;
+    private IIpcPeerValidator? _validatedWith;
     private long _nextCorrelationId;
     private long _sendSequence;
     private long _receiveSequence;
@@ -88,6 +91,18 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
 
     public bool IsConnected => Volatile.Read(ref _closed) == 0 && Volatile.Read(ref _started) == 1;
 
+    /// <summary>Set when the host rejected the client because no peer rule allowed it.</summary>
+    public IpcPeerDecision? Rejection { get; private set; }
+
+    /// <summary>The validator this session's peer was last checked with (null: none configured).</summary>
+    public IIpcPeerValidator? ValidatedWith => Volatile.Read(ref _validatedWith);
+
+    public bool HasPermission(string permission)
+    {
+        IpcPeerDecision? decision = Volatile.Read(ref _decision);
+        return decision is null || decision.Grants(permission);
+    }
+
     public IIpcRequestSender Requests => this;
 
     public IIpcCommandSender Commands => this;
@@ -103,6 +118,14 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         await RunHandshakeAsync(
             async token =>
             {
+                // Check the host before sending anything, so an untrusted host learns nothing.
+                IpcPeerDecision? decision = CheckPeer(IpcPeerRole.Host, _options.Security.PeerValidator, claimedAppName: string.Empty);
+                if (decision is { IsAllowed: false })
+                {
+                    _logger.Write(IpcLogLevel.Warning, IpcEventIds.HostNotTrusted, $"Refused host {Peer}: {decision.Reason}. Identity: {Peer.Identity}.");
+                    throw new IpcHandshakeException("The host is not trusted: " + decision.Reason);
+                }
+
                 await WriteDirectAsync(FrameKind.Hello, Handshake.EncodeHello(_options.MaxMessageSize, 0, _options.AppName), token).ConfigureAwait(false);
                 Frame frame = await ReadHandshakeFrameAsync(FrameKind.HelloAck, token).ConfigureAwait(false);
                 HandshakeMessage ack = Handshake.Decode(frame.Payload, FrameKind.HelloAck);
@@ -134,6 +157,19 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                 if (reason is null && hello.First != FrameCodec.ProtocolVersion)
                 {
                     reason = $"Unsupported protocol version {hello.First}; the host supports version {FrameCodec.ProtocolVersion}.";
+                }
+
+                if (reason is null)
+                {
+                    IpcPeerDecision? decision = CheckPeer(IpcPeerRole.Client, _options.Security.PeerValidator, hello.Text);
+                    if (decision is { IsAllowed: false })
+                    {
+                        Rejection = decision;
+                        _logger.Write(IpcLogLevel.Warning, IpcEventIds.PeerRejected, $"Rejected {Peer} ('{hello.Text}'): {decision.Reason}. Identity: {Peer.Identity}.");
+
+                        // The client only learns that it was refused, not which rule failed.
+                        reason = "This application is not allowed to connect.";
+                    }
                 }
 
                 if (reason is not null)
@@ -178,6 +214,67 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
             _logger.Write(IpcLogLevel.Warning, IpcEventIds.HandshakeFailed, $"Handshake with {Peer} failed: {ex.Message}", ex);
             throw new IpcHandshakeException("The handshake failed: " + ex.Message, ex);
         }
+    }
+
+    /// <summary>Runs the validator (if any) and stores the decision. Returns null when no validator is configured.</summary>
+    private IpcPeerDecision? CheckPeer(IpcPeerRole role, IIpcPeerValidator? validator, string claimedAppName)
+    {
+        _check ??= new IpcPeerCheck(role, Peer.Identity, claimedAppName, _connection as IIpcPeerInspector);
+        IpcPeerDecision? decision = validator is null ? null : RunValidator(validator, _check);
+        Volatile.Write(ref _decision, decision);
+        Volatile.Write(ref _validatedWith, validator);
+        return decision;
+    }
+
+    private IpcPeerDecision RunValidator(IIpcPeerValidator validator, IpcPeerCheck check)
+    {
+        try
+        {
+            return validator.Validate(check) ?? IpcPeerDecision.Reject("the validator returned no decision");
+        }
+#pragma warning disable CA1031 // A failing validator rejects; it must not crash the host.
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            _logger.Write(IpcLogLevel.Error, IpcEventIds.PeerRejected, $"The peer validator failed for {Peer}.", ex);
+            return IpcPeerDecision.Reject("the validator failed: " + ex.GetType().Name);
+        }
+    }
+
+    /// <summary>
+    /// Checks a live session again with new rules. Closes it when the peer is no longer allowed, otherwise updates its permissions.
+    /// </summary>
+    public void Revalidate(IIpcPeerValidator? validator)
+    {
+        if (_check is null || Volatile.Read(ref _closed) == 1)
+        {
+            Volatile.Write(ref _validatedWith, validator);
+            return;
+        }
+
+        IpcPeerDecision? decision = validator is null ? null : RunValidator(validator, _check);
+        Volatile.Write(ref _validatedWith, validator);
+        if (decision is { IsAllowed: false })
+        {
+            _logger.Write(IpcLogLevel.Warning, IpcEventIds.AccessRevoked, $"Closing session {Id} with {Peer}: the new rules no longer allow it ({decision.Reason}).");
+            Close(IpcDisconnectReason.AccessRevoked, null);
+            return;
+        }
+
+        Volatile.Write(ref _decision, decision);
+    }
+
+    /// <summary>Returns a Denied result when the peer lacks a permission the action needs.</summary>
+    private byte[]? CheckPermission(Frame frame)
+    {
+        string? missing = _options.Security.FindMissingPermission(frame.Action, HasPermission);
+        if (missing is null)
+        {
+            return null;
+        }
+
+        _logger.Write(IpcLogLevel.Warning, IpcEventIds.PermissionDenied, $"Denied '{frame.Action}' from {Peer}: it lacks permission '{missing}'.");
+        return ResultCodec.EncodeFailure(IpcStatus.Denied, IpcErrorCodes.None, "Permission denied.");
     }
 
     private void ResolvePeerIdentity()
@@ -566,6 +663,13 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
 
     private void DispatchRequest(Frame frame)
     {
+        // Permissions first, so a peer can't probe which actions exist.
+        if (CheckPermission(frame) is byte[] denied)
+        {
+            SendResult(FrameKind.Response, frame.CorrelationId, denied);
+            return;
+        }
+
         if (!_requestHandlers.TryGet(frame.Action, out RequestHandlerEntry? entry))
         {
             _logger.Write(IpcLogLevel.Debug, IpcEventIds.RequestHandlerNotFound, $"No request handler for '{frame.Action}' (from {Peer}).");
@@ -656,6 +760,16 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     private void DispatchCommand(Frame frame)
     {
         bool ack = frame.HasFlag(FrameFlags.AckRequired);
+        if (CheckPermission(frame) is byte[] denied)
+        {
+            if (ack)
+            {
+                SendResult(FrameKind.CommandAck, frame.CorrelationId, denied);
+            }
+
+            return;
+        }
+
         if (!_commandHandlers.TryGet(frame.Action, out CommandHandlerEntry? entry))
         {
             _logger.Write(IpcLogLevel.Debug, IpcEventIds.CommandHandlerNotFound, $"No command handler for '{frame.Action}' (from {Peer}).");

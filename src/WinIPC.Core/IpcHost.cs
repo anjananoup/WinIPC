@@ -54,6 +54,9 @@ public sealed class IpcHost : IDisposable
     /// <summary>Raised after a client completes the handshake.</summary>
     public event EventHandler<IpcSessionEventArgs>? PeerConnected;
 
+    /// <summary>Raised when a client was refused because no peer rule allows it. The reason is for local logs only.</summary>
+    public event EventHandler<IpcPeerRejectedEventArgs>? PeerRejected;
+
     /// <summary>Raised when a session ends.</summary>
     public event EventHandler<IpcDisconnectedEventArgs>? PeerDisconnected;
 
@@ -186,6 +189,11 @@ public sealed class IpcHost : IDisposable
 #pragma warning restore CA1031
             {
                 connection.Dispose();
+                if (session.Rejection is IpcPeerDecision rejection)
+                {
+                    Raise(PeerRejected, new IpcPeerRejectedEventArgs(session.Peer, session.PeerAppName, rejection.Reason));
+                }
+
                 return;
             }
 
@@ -199,6 +207,18 @@ public sealed class IpcHost : IDisposable
             session.Disconnected += OnSessionDisconnected;
             slotReserved = false; // released when the session disconnects
             session.Start();
+
+            // The rules may have changed while this peer was in its handshake; UpdatePeerValidator can't see it yet.
+            IIpcPeerValidator? current = _options.Security.PeerValidator;
+            if (!ReferenceEquals(session.ValidatedWith, current))
+            {
+                session.Revalidate(current);
+                if (!session.IsConnected)
+                {
+                    return;
+                }
+            }
+
             _logger.Write(IpcLogLevel.Information, IpcEventIds.PeerConnected, $"Session {session.Id}: {session.Peer} connected ('{session.PeerAppName}').");
             Raise(PeerConnected, new IpcSessionEventArgs(session));
         }
@@ -210,6 +230,32 @@ public sealed class IpcHost : IDisposable
                 Interlocked.Decrement(ref _reservedSlots);
             }
         }
+    }
+
+    /// <summary>
+    /// Replaces the peer validator and checks every live session again: sessions whose peer is no longer allowed are
+    /// closed with <see cref="IpcDisconnectReason.AccessRevoked"/>; the rest get their new permissions. Null admits everyone.
+    /// </summary>
+    public void UpdatePeerValidator(IIpcPeerValidator? validator)
+    {
+        _options.Security.PeerValidator = validator;
+        foreach (IpcSession session in _sessions.Values)
+        {
+            session.Revalidate(validator);
+        }
+    }
+
+    /// <summary>Replaces the allowed-app rules; see <see cref="UpdatePeerValidator"/>.</summary>
+    public void UpdateAllowedApps(Action<IpcAppRules> configure)
+    {
+        if (configure is null)
+        {
+            throw new ArgumentNullException(nameof(configure));
+        }
+
+        var rules = new IpcAppRules();
+        configure(rules);
+        UpdatePeerValidator(rules);
     }
 
     private void OnSessionDisconnected(object? sender, IpcDisconnectedEventArgs e)

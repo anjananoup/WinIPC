@@ -184,6 +184,17 @@ Where the rules are enforced:
 3. **On every message:** §5.3.
 4. **Runtime revocation:** `UpdateAllowedApps(...)` re-checks live connections and drops peers that no longer match.
 
+**As implemented (Phase 3a).** `IpcAppRule` builds one rule: `Package(pattern)`, `Executable(pattern)`, `Publisher(thumbprint)`, `AnyProcess()` or `Custom(name, predicate)`, plus conditions `WithSha256`, `RequireSigned`, `SignedBy`, `SameUser`, `SameSession`, `User(sid)`, `MinimumIntegrity`, `RequireElevated`, `AppContainerOnly`, `Where(...)`, and `Grant(permissions…)`. `IpcAppRules` is the list (any rule matches; permissions are the union of matching rules; empty allows nobody). Set it with `IpcHostBuilder.AllowApps(...)`, `IpcClientBuilder.TrustHosts(...)` or `options.Security.PeerValidator` (any `IIpcPeerValidator`).
+
+- The host checks after Hello and before HelloAck. A rejected client only learns "not allowed"; the failed conditions go to the local log (`PeerRejected`, 7000) and the `IpcHost.PeerRejected` event.
+- The client checks the host **before sending Hello** (`HostNotTrusted`, 7001).
+- Hash and signer are computed only when a rule asks, from the image path read through the peer's own open process handle, and cached per file version. The signer certificate comes from the same `WinVerifyTrust` call that verified the signature (embedded signatures, no revocation check, no network).
+- A validator or condition that throws rejects the peer.
+- `IpcHost.UpdateAllowedApps(...)` / `UpdatePeerValidator(...)` re-check live sessions: peers no longer allowed are closed with `AccessRevoked`, the rest get their new permissions. A session that was mid-handshake during the update is re-checked as it joins.
+- Permissions: `options.Security.RequirePermission("files.*", "files")`. Checked before the handler lookup, so peers can't probe which actions exist (`Denied`, `PermissionDenied` 7002). No peer rules means every permission.
+
+Limits: rules on a path are only as strong as the folder's permissions (a user who can write there can rename a running exe and drop another file in its place), so pair `Executable` with `SignedBy` or `WithSha256`. Catalog-signed system files have no embedded signature and read as unsigned.
+
 **Clients check the host the same way** through `TrustedHosts(...)` with `GetNamedPipeServerProcessId`, and also the pipe owner SID when the host is a service.
 
 ### 5.3 Checking every message
@@ -480,7 +491,8 @@ host.Streams.OnFile("doc.upload", decide: ctx => ctx.Accept(), completed: f => {
 | 0 | Repo scaffold, CI (build, test, AOT publish), analyzers, coding rules | Green CI on windows-latest |
 | 1 | Abstractions, framing, in-memory and named-pipe transports, **Request** and **Command**, logging, baseline protections | Round-trip and timeout tests; net48 and net8 AOT samples work |
 | 2 | Security configuration: PipeAccess modes, `PeerIdentity` collection | Low-IL, access-denied and squatting tests behave as configured (remote and cross-user need extra machines or accounts; covered by the baseline flags and SDDL tests) |
-| 3 | `.Security(...)` facade and presets, agreement step, allowed-app rules, handshake modes, session key, per-frame HMAC, process liveness check, sender stamping, permissions | Handle-theft and replay tests are detected |
+| 3a | Allowed-app rules, client checks of the host, permissions per action, runtime revocation | Rules, permission and revocation tests on both transports |
+| 3b | `.Security(...)` facade and presets, agreement step, handshake modes, session key, per-frame HMAC, process liveness check, sender stamping | Handle-theft and replay tests are detected |
 | 4 | **Event** type: broadcast hub, sticky values, slow-consumer policy, rate limits, revocation | 100 clients × 10k events/s with no leaks |
 | 5 | **Stream** type: stream connection, 2 MB chunks, buffer pool, flow control, resume, file transfer API | 10 GB transfer; resume after a killed connection; path traversal tests |
 | 6 | System.Text.Json and Protobuf serializer adapters, MEL adapter | Zero trim and AOT warnings |

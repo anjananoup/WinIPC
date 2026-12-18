@@ -57,6 +57,9 @@ public class IpcOptions
     /// </summary>
     public SynchronizationContext? HandlerSynchronizationContext { get; set; }
 
+    /// <summary>Peer rules and per-action permissions. See <see cref="IpcSecurityOptions"/>.</summary>
+    public IpcSecurityOptions Security { get; } = new IpcSecurityOptions();
+
     internal virtual void Validate()
     {
         if (Logger is null)

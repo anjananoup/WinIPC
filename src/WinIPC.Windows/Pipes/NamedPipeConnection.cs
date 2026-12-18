@@ -8,7 +8,7 @@ namespace WinIPC.Windows.Pipes;
 #if NET8_0_OR_GREATER
 [System.Runtime.Versioning.SupportedOSPlatform("windows")]
 #endif
-internal sealed class NamedPipeConnection : IIpcConnection
+internal sealed class NamedPipeConnection : IIpcConnection, IIpcPeerInspector
 {
     private readonly SafePipeHandle _pipe;
     private readonly bool _isServer;
@@ -17,6 +17,7 @@ internal sealed class NamedPipeConnection : IIpcConnection
     private readonly DateTimeOffset _connectedAt = DateTimeOffset.UtcNow;
     private readonly object _lock = new();
     private SafeProcessHandle? _peerProcess;
+    private volatile string? _verifiedImagePath;
     private bool _disposed;
 
     public NamedPipeConnection(Stream stream, SafePipeHandle pipe, bool isServer, IpcPeerInfo peer)
@@ -71,6 +72,7 @@ internal sealed class NamedPipeConnection : IIpcConnection
                 KeepProcess(process);
             }
 
+            _verifiedImagePath = imagePath;
             return new PeerIdentity(
                 processId: Peer.ProcessId,
                 processStartTime: startTime,
@@ -89,6 +91,39 @@ internal sealed class NamedPipeConnection : IIpcConnection
         catch (Exception ex) when (ex is ObjectDisposedException or EntryPointNotFoundException or DllNotFoundException)
         {
             return new PeerIdentity(processId: Peer.ProcessId);
+        }
+    }
+
+    private static readonly Lazy<PeerIdentity> LocalIdentity = new(ReadLocalIdentity);
+
+    public PeerIdentity GetLocalIdentity() => LocalIdentity.Value;
+
+    /// <summary>Hashes the peer's executable. Only the path read from the peer's own (still open) process handle is used.</summary>
+    public string? GetPeerImageSha256() => _verifiedImagePath is string path ? ImageInspector.Sha256(path) : null;
+
+    public IpcSignerInfo? GetPeerSigner() => _verifiedImagePath is string path ? ImageInspector.Signer(path) : null;
+
+    private static PeerIdentity ReadLocalIdentity()
+    {
+        try
+        {
+            TokenFacts token = WindowsSecurity.ReadCurrentProcessToken();
+            using var self = System.Diagnostics.Process.GetCurrentProcess();
+            return new PeerIdentity(
+                processId: self.Id,
+                userSid: token.UserSid,
+                logonSid: token.LogonSid,
+                sessionId: token.SessionId,
+                integrityLevel: token.IntegrityLevel,
+                isElevated: token.IsElevated,
+                isAppContainer: token.IsAppContainer,
+                appContainerSid: token.AppContainerSid,
+                packageFamilyName: token.PackageFamilyName,
+                packageFullName: token.PackageFullName);
+        }
+        catch (IpcTransportException)
+        {
+            return PeerIdentity.Unknown;
         }
     }
 
