@@ -90,15 +90,16 @@ public class CngAesGcmTests
         await host.StartAsync();
         using IpcClient client = new IpcClientBuilder(name).UseNamedPipes().Build();
         await client.ConnectAsync();
-
-        Assert.Equal(IpcMessageIntegrity.AesGcm, ((IpcSession)client.Session!).Integrity);
-        Assert.Equal(IpcMessageIntegrity.AesGcm, ((IpcSession)host.Sessions.Single()).Integrity);
         foreach (int size in new[] { 10, 200_000 })
         {
             byte[] body = Bytes(size, size);
             IpcResult<byte[]> echoed = await client.Requests.SendAsync("echo", body, IpcSerializers.Bytes, IpcSerializers.Bytes);
             Assert.Equal(body, echoed.Value);
         }
+
+        // After a request has been answered, the host's session surely exists.
+        Assert.Equal(IpcMessageIntegrity.AesGcm, ((IpcSession)client.Session!).Integrity);
+        Assert.Equal(IpcMessageIntegrity.AesGcm, ((IpcSession)host.Sessions.Single()).Integrity);
     }
 
     private static byte[] Bytes(int length, int seed)

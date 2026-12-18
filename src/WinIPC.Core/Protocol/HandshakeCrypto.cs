@@ -351,6 +351,11 @@ internal abstract class GcmFrameMacBase : FrameMac
     public sealed override bool VerifyContiguous(byte[] buffer, int offset, int length)
     {
         int headLength = HeadLength(buffer.AsSpan(offset, FrameCodec.HeaderSize), length - FrameCodec.HeaderSize);
+        if (headLength > length)
+        {
+            return false; // the header's action length doesn't fit the frame: it can't be the frame that was signed
+        }
+
         ReadOnlySpan<byte> frame = buffer.AsSpan(offset, length);
         ReadOnlySpan<byte> head = frame.Slice(0, headLength);
         Span<byte> nonce = stackalloc byte[NonceSize];
