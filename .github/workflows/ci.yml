@@ -50,6 +50,9 @@ jobs:
       - name: Benchmarks with HMAC instead of AES-GCM (indicative)
         run: dotnet run --project benchmarks/WinIPC.Benchmarks -c Release --no-build -- latency --pipes --hmac
 
+      - name: Latency with IpcPayload (pooled buffers, no copies)
+        run: dotnet run --project benchmarks/WinIPC.Benchmarks -c Release --no-build -- latency --pipes --payload
+
       - name: Frame tag cost by algorithm
         run: dotnet run --project benchmarks/WinIPC.Benchmarks -c Release --no-build -- crypto
 

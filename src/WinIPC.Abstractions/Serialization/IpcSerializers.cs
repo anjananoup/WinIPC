@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Text;
 
 namespace WinIPC;
@@ -14,6 +15,17 @@ public static class IpcSerializers
 
     /// <summary>An empty payload.</summary>
     public static IIpcSerializer<IpcVoid> Void { get; } = new VoidSerializer();
+
+    /// <summary>
+    /// Raw bytes in pooled buffers, sent and received without copying: see <see cref="IpcPayload"/> for who owns a
+    /// payload when. For requests, responses and commands, WinIPC writes a sent payload straight from its buffer and hands
+    /// a received one over in the buffer it was read into. Events and stream messages copy it.
+    /// </summary>
+    /// <remarks>
+    /// Serializing a payload, through either <c>Serialize</c> method, takes ownership of it: the payload is disposed
+    /// afterwards. <c>Deserialize</c> copies the bytes into a new pooled payload, which the caller owns.
+    /// </remarks>
+    public static IIpcBufferSerializer<IpcPayload> Payload { get; } = new PayloadSerializer();
 
     private sealed class StringSerializer : IIpcSerializer<string>
     {
@@ -35,6 +47,28 @@ public static class IpcSerializers
         public byte[] Serialize(byte[] value) => value ?? throw new ArgumentNullException(nameof(value));
 
         public byte[] Deserialize(ReadOnlySpan<byte> data) => data.ToArray();
+    }
+
+    private sealed class PayloadSerializer : IIpcBufferSerializer<IpcPayload>, IIpcPayloadTransfer<IpcPayload>
+    {
+        public byte[] Serialize(IpcPayload value)
+        {
+            using IpcPayload owned = value ?? throw new ArgumentNullException(nameof(value));
+            return owned.ToArray();
+        }
+
+        public void Serialize(IpcPayload value, IBufferWriter<byte> destination)
+        {
+            using IpcPayload owned = value ?? throw new ArgumentNullException(nameof(value));
+            destination.Write(owned.Span);
+        }
+
+        public IpcPayload Deserialize(ReadOnlySpan<byte> data) => IpcPayload.CopyOf(data);
+
+        public bool TryTake(IpcPayload value, out byte[] array, out int offset, out int length, out bool pooled)
+            => (value ?? throw new ArgumentNullException(nameof(value))).TryTake(out array, out offset, out length, out pooled);
+
+        public IpcPayload Adopt(byte[] array, int offset, int length, bool pooled) => IpcPayload.Adopt(array, offset, length, pooled);
     }
 
     private sealed class VoidSerializer : IIpcSerializer<IpcVoid>

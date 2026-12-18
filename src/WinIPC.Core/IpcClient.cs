@@ -152,6 +152,7 @@ public sealed class IpcClientRequests : IpcRequestHandlers, IIpcRequestSender
         IIpcSession? session = _client.CurrentSession;
         if (session is null)
         {
+            OutgoingBody.Discard(request, requestSerializer);
             return Task.FromResult(IpcResult<TResponse>.Failure(IpcStatus.Disconnected, IpcErrorCodes.None, "The client is not connected."));
         }
 
@@ -175,6 +176,7 @@ public sealed class IpcClientCommands : IpcCommandHandlers, IIpcCommandSender
         IIpcSession? session = _client.CurrentSession;
         if (session is null)
         {
+            OutgoingBody.Discard(message, serializer);
             return Task.FromResult(new IpcResult(IpcStatus.Disconnected, IpcErrorCodes.None, "The client is not connected."));
         }
 

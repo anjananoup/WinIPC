@@ -82,10 +82,14 @@ internal static class FrameCodec
     /// that it fits (<see cref="EncodedLength"/>). Returns the number of bytes written.
     /// </summary>
     public static int EncodeInto(byte[] buffer, int offset, FrameKind kind, FrameFlags flags, long sequence, long correlationId, uint timeoutMs, byte[]? action, byte[]? prefix, byte[] payload, FrameMac? mac)
+        => EncodeInto(buffer, offset, kind, flags, sequence, correlationId, timeoutMs, action, prefix, payload, 0, payload.Length, mac);
+
+    /// <summary>Encodes a frame whose body is <paramref name="bodyLength"/> bytes of <paramref name="body"/> from <paramref name="bodyOffset"/>.</summary>
+    public static int EncodeInto(byte[] buffer, int offset, FrameKind kind, FrameFlags flags, long sequence, long correlationId, uint timeoutMs, byte[]? action, byte[]? prefix, byte[] body, int bodyOffset, int bodyLength, FrameMac? mac)
     {
         int actionLength = action?.Length ?? 0;
         int prefixLength = prefix?.Length ?? 0;
-        int payloadLength = prefixLength + payload.Length;
+        int payloadLength = prefixLength + bodyLength;
         WriteHeader(buffer, offset, kind, flags, sequence, correlationId, timeoutMs, actionLength, payloadLength);
         int position = offset + HeaderSize;
         if (actionLength > 0)
@@ -100,8 +104,8 @@ internal static class FrameCodec
             position += prefixLength;
         }
 
-        Buffer.BlockCopy(payload, 0, buffer, position, payload.Length);
-        position += payload.Length;
+        Buffer.BlockCopy(body, bodyOffset, buffer, position, bodyLength);
+        position += bodyLength;
         if (mac is not null)
         {
             mac.Sign(buffer, offset, position - offset);
