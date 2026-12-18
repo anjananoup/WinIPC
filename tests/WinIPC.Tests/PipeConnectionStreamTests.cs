@@ -23,7 +23,7 @@ public class PipeConnectionStreamTests
         var random = new Random(pieceSize);
         var sent = new List<(FrameKind Kind, string Action, byte[] Payload)>();
         using var wire = new MemoryStream();
-        int[] sizes = { 0, 1, 31, 32, 100, 65_535, 65_536, 65_537, 200_000, 3 };
+        int[] sizes = { 0, 1, 31, 32, 100, 4_095, 4_096, 4_097, 65_535, 65_536, 65_537, 200_000, 3 };
         long sequence = 0;
         foreach (int size in sizes)
         {
