@@ -12,6 +12,9 @@ internal sealed class NamedPipeConnection : IIpcConnection
 {
     private readonly SafePipeHandle _pipe;
     private readonly bool _isServer;
+    // Process creation time and this clock come from the same system time, and a peer's creation is recorded before it can
+    // connect, so a genuine peer always started earlier. No slack: any slack would widen the PID-reuse window.
+    private readonly DateTimeOffset _connectedAt = DateTimeOffset.UtcNow;
     private readonly object _lock = new();
     private SafeProcessHandle? _peerProcess;
     private bool _disposed;
@@ -45,8 +48,21 @@ internal sealed class NamedPipeConnection : IIpcConnection
             DateTimeOffset? startTime = null;
             if (process is not null)
             {
-                imagePath = WindowsSecurity.GetImagePath(process);
                 startTime = WindowsSecurity.GetStartTime(process);
+
+                // The PID was read when the pipe connected. If the peer has since exited and the PID was reused,
+                // the process we opened started after the connection, so it can't be the peer. Report no process facts.
+                if (startTime is null || startTime.Value > _connectedAt)
+                {
+                    process.Dispose();
+                    process = null;
+                    startTime = null;
+                }
+            }
+
+            if (process is not null)
+            {
+                imagePath = WindowsSecurity.GetImagePath(process);
                 if (!_isServer)
                 {
                     token = WindowsSecurity.ReadProcessToken(process);

@@ -136,13 +136,26 @@ internal static unsafe class WindowsSecurity
 
     public static string? GetImagePath(SafeProcessHandle process)
     {
-        const int Capacity = 32768;
-        char[] buffer = new char[Capacity];
-        uint size = Capacity;
-        fixed (char* p = buffer)
+        // Most paths fit in MAX_PATH; long paths get one retry with the largest size Windows allows.
+        foreach (int capacity in new[] { 260, 32768 })
         {
-            return QueryFullProcessImageName(process, 0, p, ref size) != 0 ? new string(p, 0, (int)size) : null;
+            char[] buffer = new char[capacity];
+            uint size = (uint)capacity;
+            fixed (char* p = buffer)
+            {
+                if (QueryFullProcessImageName(process, 0, p, ref size) != 0)
+                {
+                    return new string(p, 0, (int)size);
+                }
+            }
+
+            if (Marshal.GetLastWin32Error() != ERROR_INSUFFICIENT_BUFFER)
+            {
+                return null;
+            }
         }
+
+        return null;
     }
 
     public static DateTimeOffset? GetStartTime(SafeProcessHandle process)

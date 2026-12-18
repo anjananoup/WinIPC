@@ -30,6 +30,15 @@ public class PipeSecurityTests
         _ => throw new ArgumentOutOfRangeException(nameof(mode)),
     };
 
+    /// <summary>SDDL output uses aliases for well-known accounts, such as LA for the built-in Administrator (RID 500).</summary>
+    private static bool GrantsSelf(string sddl)
+    {
+        string sid = SelfSid();
+        string? alias = sid.EndsWith("-500", StringComparison.Ordinal) ? "LA" : sid == "S-1-5-18" ? "SY" : null;
+        return sddl.IndexOf(";;;" + sid + ")", StringComparison.Ordinal) >= 0
+            || (alias is not null && sddl.IndexOf(";;;" + alias + ")", StringComparison.Ordinal) >= 0);
+    }
+
     private static async Task<IpcHost> StartHostAsync(string name, PipeAccess access)
     {
         IpcHost host = new IpcHostBuilder(name).UseNamedPipes(o => o.Access = access).Build();
@@ -71,7 +80,7 @@ public class PipeSecurityTests
 
         Assert.StartsWith("D:P", sddl, StringComparison.Ordinal);
         Assert.Matches(@"\(D;;[A-Z0-9x]+;;;NU\)", sddl);
-        Assert.Contains(";;;" + SelfSid() + ")", sddl, StringComparison.Ordinal);
+        Assert.True(GrantsSelf(sddl), "The DACL doesn't name this user: " + sddl);
         Assert.DoesNotContain(";;;WD)", sddl, StringComparison.Ordinal); // no Everyone
         Assert.DoesNotContain(";;;AN)", sddl, StringComparison.Ordinal); // no Anonymous
     }
@@ -85,7 +94,7 @@ public class PipeSecurityTests
 
         Assert.Contains(WindowsSecurity.DerivePackageSid("WinIPC.Test_8wekyb3d8bbwe"), sddl, StringComparison.Ordinal);
         Assert.StartsWith("S-1-15-2-", WindowsSecurity.DerivePackageSid("WinIPC.Test_8wekyb3d8bbwe"), StringComparison.Ordinal);
-        Assert.Contains("S:(ML;;NWNR;;;LW)", sddl, StringComparison.Ordinal);
+        Assert.True(sddl.IndexOf("S:(ML;;NWNR;;;LW)", StringComparison.Ordinal) >= 0, "No Low label: " + sddl);
     }
 
     [WindowsFact]
@@ -123,14 +132,8 @@ public class PipeSecurityTests
         using IpcHost host = await StartHostAsync(name, access);
 
         int error = LowIntegrityProbe.TryOpen(name);
-        if (admitted)
-        {
-            Assert.Equal(0, error);
-        }
-        else
-        {
-            Assert.Equal(NativeMethods.ERROR_ACCESS_DENIED, error);
-        }
+        string sddl = mode == "default" ? "(default)" : ReadPipeSddl(name);
+        Assert.True(error == (admitted ? 0 : NativeMethods.ERROR_ACCESS_DENIED), $"Win32 error {error} for {mode}; pipe security: {sddl}");
     }
 
     [WindowsFact]
@@ -191,19 +194,30 @@ public class PipeSecurityTests
         string name = NewPipeName();
         using IpcHost host = await StartHostAsync(name, PipeAccess.CurrentUser());
         using Process self = Process.GetCurrentProcess();
+
+        // Warm up first: the thread pool and pipe I/O create handles on first use.
+        await ConnectAndDisconnectAsync(name, 20);
+        Assert.True(await TaskTestExtensions.EventuallyAsync(() => host.Sessions.Count == 0));
         self.Refresh();
         int before = self.HandleCount;
 
-        for (int i = 0; i < 20; i++)
+        // Each connection opens two process handles (host -> client and client -> host). A leak would add 200 here.
+        await ConnectAndDisconnectAsync(name, 100);
+        Assert.True(await TaskTestExtensions.EventuallyAsync(() => host.Sessions.Count == 0));
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        self.Refresh();
+        Assert.True(self.HandleCount - before < 60, $"Handle count grew from {before} to {self.HandleCount}.");
+    }
+
+    private static async Task ConnectAndDisconnectAsync(string name, int count)
+    {
+        for (int i = 0; i < count; i++)
         {
             using IpcClient client = new IpcClientBuilder(name).UseNamedPipes().Build();
             await client.ConnectAsync();
             await client.DisconnectAsync();
         }
-
-        Assert.True(await TaskTestExtensions.EventuallyAsync(() => host.Sessions.Count == 0));
-        self.Refresh();
-        Assert.True(self.HandleCount - before < 30, $"Handle count grew from {before} to {self.HandleCount}.");
     }
 #pragma warning restore CA1416
 }
