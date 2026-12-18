@@ -15,7 +15,7 @@ env:
 
 jobs:
   windows:
-    name: Windows (net8.0 + net48)
+    name: Windows (net8.0 + net48, named pipes, Native AOT)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -30,6 +30,19 @@ jobs:
       - name: Test (net8.0 and net48, including real named pipes)
         run: dotnet test WinIPC.sln -c Release --no-build --logger "console;verbosity=normal"
 
+      - name: Publish sample with Native AOT (warnings are errors)
+        run: dotnet publish samples/WinIPC.Samples.Echo -c Release -r win-x64 -o artifacts/aot -p:TreatWarningsAsErrors=true
+
+      - name: Run Native AOT sample over named pipes
+        shell: pwsh
+        run: |
+          $output = & ./artifacts/aot/WinIPC.Samples.Echo.exe demo
+          $output
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($output -match 'named pipes')) { throw "The demo did not use named pipes." }
+          if (-not ($output -match '\[client\] Success: echo from host')) { throw "The request did not round-trip." }
+          if (-not ($output -match 'command acknowledged: Success')) { throw "The command was not acknowledged." }
+
       - name: Pack
         run: dotnet pack WinIPC.sln -c Release --no-build -o artifacts/packages
 
@@ -39,7 +52,7 @@ jobs:
           path: artifacts/packages/*.nupkg
 
   linux:
-    name: Linux
+    name: Linux (core tests, Native AOT)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -54,3 +67,12 @@ jobs:
       - name: Test
         run: dotnet test WinIPC.sln -c Release --no-build
 
+      - name: Publish sample with Native AOT (warnings are errors)
+        run: dotnet publish samples/WinIPC.Samples.Echo -c Release -r linux-x64 -o artifacts/aot -p:TreatWarningsAsErrors=true
+
+      - name: Run Native AOT sample (in-memory transport)
+        run: |
+          output=$(./artifacts/aot/WinIPC.Samples.Echo demo)
+          echo "$output"
+          echo "$output" | grep -q '\[client\] Success: echo from host'
+          echo "$output" | grep -q 'command acknowledged: Success'

@@ -1,0 +1,96 @@
+using System;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+using WinIPC;
+using WinIPC.Windows;
+
+// WinIPC echo sample. Published with Native AOT in CI to prove the library needs no reflection.
+//
+//   WinIPC.Samples.Echo host     start a host on a named pipe (Windows)
+//   WinIPC.Samples.Echo client   connect to that host and send a request and a command (Windows)
+//   WinIPC.Samples.Echo demo     run host and client in one process (named pipes on Windows, in-memory elsewhere)
+
+const string Endpoint = "winipc.samples.echo";
+string mode = args.Length > 0 ? args[0] : "demo";
+bool windows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+var logger = new ConsoleLogger();
+
+switch (mode)
+{
+    case "host":
+        await RunHostAsync(new NamedPipeTransport(), waitForEnter: true);
+        break;
+    case "client":
+        await RunClientAsync(new NamedPipeTransport());
+        break;
+    case "demo":
+        IIpcTransport transport = windows ? new NamedPipeTransport() : new InMemoryTransport();
+        Console.WriteLine($"Demo over {(windows ? "named pipes" : "the in-memory transport")}.");
+        using (IpcHost host = await RunHostAsync(transport, waitForEnter: false))
+        {
+            await RunClientAsync(transport);
+            await host.StopAsync();
+        }
+
+        break;
+    default:
+        Console.WriteLine("Usage: WinIPC.Samples.Echo [host|client|demo]");
+        return 1;
+}
+
+return 0;
+
+async Task<IpcHost> RunHostAsync(IIpcTransport transport, bool waitForEnter)
+{
+    IpcHost host = new IpcHostBuilder(Endpoint)
+        .UseTransport(transport)
+        .UseLogger(logger)
+        .Configure(o => o.AppName = "echo-host")
+        .Build();
+
+    host.Requests.Handle("echo", IpcSerializers.Utf8String, IpcSerializers.Utf8String,
+        (string text, IpcRequestContext ctx) => $"echo from host: {text} (you are pid {ctx.Sender.ProcessId})");
+    host.Commands.Handle("print", IpcSerializers.Utf8String,
+        (string text, IpcCommandContext ctx) => Console.WriteLine($"[host] command from '{ctx.Session.PeerAppName}': {text}"));
+
+    await host.StartAsync();
+    Console.WriteLine($"[host] listening on '{Endpoint}'.");
+    if (waitForEnter)
+    {
+        Console.WriteLine("[host] press Enter to stop.");
+        Console.ReadLine();
+        await host.StopAsync();
+    }
+
+    return host;
+}
+
+async Task RunClientAsync(IIpcTransport transport)
+{
+    using IpcClient client = new IpcClientBuilder(Endpoint)
+        .UseTransport(transport)
+        .UseLogger(logger)
+        .Configure(o => o.AppName = "echo-client")
+        .Build();
+
+    await client.ConnectAsync();
+    IpcResult<string> reply = await client.Requests.SendAsync("echo", "hello", IpcSerializers.Utf8String, IpcSerializers.Utf8String,
+        timeout: TimeSpan.FromSeconds(5));
+    Console.WriteLine($"[client] {reply.Status}: {(reply.IsSuccess ? reply.Value : reply.ErrorMessage)}");
+
+    IpcResult ack = await client.Commands.SendAsync("print", "hi from the client", IpcSerializers.Utf8String, requireAck: true);
+    Console.WriteLine($"[client] command acknowledged: {ack.Status}");
+
+    IpcResult<string> missing = await client.Requests.SendAsync("nope", "x", IpcSerializers.Utf8String, IpcSerializers.Utf8String);
+    Console.WriteLine($"[client] unknown action: {missing.Status}");
+
+    await client.DisconnectAsync();
+}
+
+sealed class ConsoleLogger : IIpcLogger
+{
+    public bool IsEnabled(IpcLogLevel level) => level >= IpcLogLevel.Information;
+
+    public void Log(IpcLogLevel level, int eventId, string message, Exception? exception = null)
+        => Console.WriteLine($"  log {level} {eventId}: {message}{(exception is null ? "" : " - " + exception.Message)}");
+}

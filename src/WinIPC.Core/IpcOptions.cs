@@ -1,0 +1,142 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+
+namespace WinIPC;
+
+/// <summary>Settings shared by hosts and clients.</summary>
+public class IpcOptions
+{
+    /// <summary>An informational name sent to the peer during the handshake, for logs. Never used for security decisions.</summary>
+    public string AppName { get; set; } = string.Empty;
+
+    /// <summary>Receives library logs. Defaults to <see cref="NullIpcLogger"/>.</summary>
+    public IIpcLogger Logger { get; set; } = NullIpcLogger.Instance;
+
+    /// <summary>
+    /// The largest Request, Response or Command payload this side accepts, in bytes. Default 4 MB.
+    /// Each side announces its limit during the handshake and never sends more than the peer's limit.
+    /// </summary>
+    public int MaxMessageSize { get; set; } = 4 * 1024 * 1024;
+
+    /// <summary>How long a request waits for its response when no per-call or per-action timeout is set. Default 30 seconds.</summary>
+    public TimeSpan DefaultRequestTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>Default timeouts per action for outgoing requests. A per-call timeout takes priority.</summary>
+    public IDictionary<string, TimeSpan> ActionTimeouts { get; } = new Dictionary<string, TimeSpan>(StringComparer.Ordinal);
+
+    /// <summary>How long the handshake may take. Default 5 seconds.</summary>
+    public TimeSpan HandshakeTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// How often to ping an idle peer. Default 10 seconds. <see cref="TimeSpan.Zero"/> turns keep-alive off.
+    /// </summary>
+    public TimeSpan KeepAliveInterval { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>The session closes when nothing arrives for this many keep-alive intervals. Default 3.</summary>
+    public int KeepAliveMissedLimit { get; set; } = 3;
+
+    /// <summary>The most incoming requests handled at the same time per session. Extra requests get <see cref="IpcStatus.Busy"/>. Default 64.</summary>
+    public int MaxConcurrentRequests { get; set; } = 64;
+
+    /// <summary>The most received commands waiting to be handled per session. Extra commands are dropped (and acknowledged as <see cref="IpcStatus.Busy"/>). Default 1024.</summary>
+    public int MaxQueuedCommands { get; set; } = 1024;
+
+    /// <summary>The most outgoing frames waiting to be written per session before senders wait. Default 1024.</summary>
+    public int MaxQueuedOutgoingFrames { get; set; } = 1024;
+
+    /// <summary>
+    /// When true, the message of an unexpected handler exception is sent to the caller.
+    /// Default false, so internal details don't leak to other processes.
+    /// </summary>
+    public bool IncludeExceptionDetails { get; set; }
+
+    /// <summary>
+    /// When set, request and command handlers run on this context, for example the UI thread of a WPF or WinForms app.
+    /// When null (default), handlers run on the thread pool.
+    /// </summary>
+    public SynchronizationContext? HandlerSynchronizationContext { get; set; }
+
+    internal virtual void Validate()
+    {
+        if (Logger is null)
+        {
+            throw new ArgumentException("Logger must not be null.");
+        }
+
+        if (MaxMessageSize < 1024 || MaxMessageSize > 64 * 1024 * 1024)
+        {
+            throw new ArgumentException("MaxMessageSize must be between 1 KB and 64 MB.");
+        }
+
+        RequirePositive(DefaultRequestTimeout, nameof(DefaultRequestTimeout));
+        RequirePositive(HandshakeTimeout, nameof(HandshakeTimeout));
+        foreach (KeyValuePair<string, TimeSpan> pair in ActionTimeouts)
+        {
+            RequirePositive(pair.Value, "ActionTimeouts[" + pair.Key + "]");
+        }
+
+        if (KeepAliveInterval < TimeSpan.Zero)
+        {
+            throw new ArgumentException("KeepAliveInterval must not be negative.");
+        }
+
+        if (KeepAliveMissedLimit < 2)
+        {
+            throw new ArgumentException("KeepAliveMissedLimit must be at least 2.");
+        }
+
+        if (MaxConcurrentRequests < 1 || MaxQueuedCommands < 1 || MaxQueuedOutgoingFrames < 1)
+        {
+            throw new ArgumentException("Queue and concurrency limits must be at least 1.");
+        }
+    }
+
+    internal static void RequirePositive(TimeSpan value, string name)
+    {
+        if (value <= TimeSpan.Zero || value.TotalMilliseconds > int.MaxValue)
+        {
+            throw new ArgumentException(name + " must be positive and at most about 24 days.");
+        }
+    }
+}
+
+/// <summary>Settings for a host.</summary>
+public sealed class IpcHostOptions : IpcOptions
+{
+    /// <summary>The most sessions at the same time. Extra clients are rejected during the handshake. Default 256.</summary>
+    public int MaxConnections { get; set; } = 256;
+
+    /// <summary>
+    /// The most connections that may be in the handshake at the same time. Extra connections are closed immediately,
+    /// so silent clients can't tie up the host. Default 32.
+    /// </summary>
+    public int MaxPendingHandshakes { get; set; } = 32;
+
+    internal override void Validate()
+    {
+        base.Validate();
+        if (MaxConnections < 1)
+        {
+            throw new ArgumentException("MaxConnections must be at least 1.");
+        }
+
+        if (MaxPendingHandshakes < 1)
+        {
+            throw new ArgumentException("MaxPendingHandshakes must be at least 1.");
+        }
+    }
+}
+
+/// <summary>Settings for a client.</summary>
+public sealed class IpcClientOptions : IpcOptions
+{
+    /// <summary>How long <c>ConnectAsync</c> keeps trying while the host isn't available. Default 5 seconds.</summary>
+    public TimeSpan ConnectTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
+    internal override void Validate()
+    {
+        base.Validate();
+        RequirePositive(ConnectTimeout, nameof(ConnectTimeout));
+    }
+}
