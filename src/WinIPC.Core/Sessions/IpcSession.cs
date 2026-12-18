@@ -161,7 +161,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                 {
                     IpcHandshakeMode.PreSharedKey or IpcHandshakeMode.ParentChild
                         => HandshakeCrypto.FixedTimeEquals(ack.Auth, HandshakeCrypto.HostProof(handshake.Key!, hello, ack.Nonce)),
-                    IpcHandshakeMode.Custom => handshake.Authenticator!.VerifyHostProof(hostContext, ack.Auth),
+                    IpcHandshakeMode.Custom => Authenticate(() => handshake.Authenticator!.VerifyHostProof(hostContext, ack.Auth)),
                     _ => ack.Auth.Length == 0,
                 };
                 if (!hostOk)
@@ -175,7 +175,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                 byte[] proof = handshake.Mode switch
                 {
                     IpcHandshakeMode.PreSharedKey or IpcHandshakeMode.ParentChild => HandshakeCrypto.ClientProof(handshake.Key!, transcript),
-                    IpcHandshakeMode.Custom => handshake.Authenticator!.CreateClientProof(clientContext) ?? Array.Empty<byte>(),
+                    IpcHandshakeMode.Custom => Authenticate(() => handshake.Authenticator!.CreateClientProof(clientContext)) ?? Array.Empty<byte>(),
                     _ => Array.Empty<byte>(),
                 };
                 await WriteDirectAsync(FrameKind.HelloProof, Handshake.EncodeProof(proof), token).ConfigureAwait(false);
@@ -187,7 +187,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                     throw new IpcHandshakeException("The host rejected the connection: " + text);
                 }
 
-                byte[]? modeSecret = handshake.Mode == IpcHandshakeMode.Custom ? handshake.Authenticator!.GetSessionSecret(clientContext) : handshake.Key;
+                byte[]? modeSecret = handshake.Mode == IpcHandshakeMode.Custom ? Authenticate(() => handshake.Authenticator!.GetSessionSecret(clientContext)) : handshake.Key;
                 EnableIntegrity(integrity, hostSecret, transcript, modeSecret, isHost: false);
                 _peerMaxMessageSize = ack.MaxMessageSize;
                 PeerAppName = ack.Text;
@@ -274,7 +274,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                 byte[] hostProof = handshake.Mode switch
                 {
                     IpcHandshakeMode.PreSharedKey or IpcHandshakeMode.ParentChild => HandshakeCrypto.HostProof(key!, helloFrame.Payload, hostNonce),
-                    IpcHandshakeMode.Custom => handshake.Authenticator!.CreateHostProof(hostContext) ?? Array.Empty<byte>(),
+                    IpcHandshakeMode.Custom => Authenticate(() => handshake.Authenticator!.CreateHostProof(hostContext)) ?? Array.Empty<byte>(),
                     _ => Array.Empty<byte>(),
                 };
                 byte[] ack = Handshake.EncodeHelloAck(new HelloAckMessage(Handshake.Accepted, _options.MaxMessageSize, 0, handshake.Mode, integrity, hostNonce, hostProof, _options.AppName));
@@ -287,7 +287,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                 bool clientOk = handshake.Mode switch
                 {
                     IpcHandshakeMode.PreSharedKey or IpcHandshakeMode.ParentChild => HandshakeCrypto.FixedTimeEquals(proof, HandshakeCrypto.ClientProof(key!, transcript)),
-                    IpcHandshakeMode.Custom => handshake.Authenticator!.VerifyClientProof(clientContext, proof),
+                    IpcHandshakeMode.Custom => Authenticate(() => handshake.Authenticator!.VerifyClientProof(clientContext, proof)),
                     _ => proof.Length == 0,
                 };
 
@@ -307,11 +307,25 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                 byte[] hostSecret = HandshakeCrypto.RandomBytes(Handshake.SecretSize);
                 await WriteDirectAsync(FrameKind.HelloDone, Handshake.EncodeDone(Handshake.Accepted, hostSecret, string.Empty), token).ConfigureAwait(false);
 
-                byte[]? modeSecret = handshake.Mode == IpcHandshakeMode.Custom ? handshake.Authenticator!.GetSessionSecret(clientContext) : key;
+                byte[]? modeSecret = handshake.Mode == IpcHandshakeMode.Custom ? Authenticate(() => handshake.Authenticator!.GetSessionSecret(clientContext)) : key;
                 EnableIntegrity(integrity, hostSecret, transcript, modeSecret, isHost: true);
                 _peerMaxMessageSize = hello.MaxMessageSize;
             },
             cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Runs custom authenticator code. Its exceptions become handshake failures.</summary>
+    private T Authenticate<T>(Func<T> call)
+    {
+        try
+        {
+            return call();
+        }
+        catch (Exception ex) when (ex is not IpcHandshakeException and not OperationCanceledException)
+        {
+            _logger.Write(IpcLogLevel.Error, IpcEventIds.HandshakeProofFailed, $"The handshake authenticator failed for {Peer}.", ex);
+            throw new IpcHandshakeException("The handshake authenticator failed: " + ex.GetType().Name, ex);
+        }
     }
 
     /// <summary>Derives the per-direction keys. Frames after the handshake carry an HMAC tag from here on.</summary>

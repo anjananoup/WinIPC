@@ -90,11 +90,12 @@ public sealed class IpcHandshakeContext
 {
     internal IpcHandshakeContext(IpcPeerRole peerRole, IpcPeerInfo peer, byte[] clientNonce, byte[] hostNonce, byte[] transcriptHash)
     {
+        // Copies: an authenticator can't change the bytes the session derives its keys from.
         PeerRole = peerRole;
         Peer = peer;
-        ClientNonce = clientNonce;
-        HostNonce = hostNonce;
-        TranscriptHash = transcriptHash;
+        ClientNonce = (byte[])clientNonce.Clone();
+        HostNonce = (byte[])hostNonce.Clone();
+        TranscriptHash = (byte[])transcriptHash.Clone();
     }
 
     /// <summary>The role of the other side.</summary>

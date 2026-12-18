@@ -192,6 +192,36 @@ public class IntegrityTests
         }
     }
 
+    private sealed class ThrowingAuthenticator : IIpcHandshakeAuthenticator
+    {
+        public byte[] CreateHostProof(IpcHandshakeContext context)
+        {
+            context.TranscriptHash[0] ^= 0xFF; // tampering with the context must not affect the session
+            return Array.Empty<byte>();
+        }
+
+        public bool VerifyHostProof(IpcHandshakeContext context, byte[] proof) => true;
+
+        public byte[] CreateClientProof(IpcHandshakeContext context) => throw new InvalidOperationException("no token");
+
+        public bool VerifyClientProof(IpcHandshakeContext context, byte[] proof) => true;
+
+        public byte[]? GetSessionSecret(IpcHandshakeContext context) => null;
+    }
+
+    [Fact]
+    public async Task A_throwing_authenticator_fails_the_handshake_cleanly()
+    {
+        var transport = new InMemoryTransport();
+        (IpcHost host, _) = await StartHostAsync(transport, "auththrows", o => o.Security.Handshake = IpcHandshake.Custom(new ThrowingAuthenticator()));
+        using (host)
+        {
+            using IpcClient client = NewClient(transport, "auththrows", configure: o => o.Security.Handshake = IpcHandshake.Custom(new ThrowingAuthenticator()));
+            IpcHandshakeException ex = await Assert.ThrowsAsync<IpcHandshakeException>(() => client.ConnectAsync());
+            Assert.Contains("authenticator failed", ex.Message, StringComparison.Ordinal);
+        }
+    }
+
     // ------------------------------------------------------------------ parent-child
 
     [Fact]
