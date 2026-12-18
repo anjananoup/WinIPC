@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- TinyIpc in the broadcast comparison. A separate project because TinyIpc's dependencies (the 11.0 Microsoft.Extensions
+       and System.* packages) would change what the other libraries in WinIPC.Comparison run on. Windows only.
+       Run "dotnet run -c Release (project benchmarks/WinIPC.Comparison.TinyIpc)". -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <AnalysisLevel>none</AnalysisLevel>
+    <EnableNETAnalyzers>false</EnableNETAnalyzers>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <!-- TinyIpc 6 depends on 11.0 packages that warn they are untested on net8.0; that is what a net8.0 app using it gets. -->
+    <SuppressTfmSupportBuildWarnings>true</SuppressTfmSupportBuildWarnings>
+    <ServerGarbageCollector>false</ServerGarbageCollector>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\WinIPC.Comparison\Broadcast.cs" Link="Broadcast.cs" />
+    <ProjectReference Include="..\..\src\WinIPC.Core\WinIPC.Core.csproj" />
+    <ProjectReference Include="..\..\src\WinIPC.Windows\WinIPC.Windows.csproj" />
+    <PackageReference Include="TinyIpc" Version="6.0.0" />
+  </ItemGroup>
+</Project>
