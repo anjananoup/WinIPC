@@ -1,0 +1,38 @@
+# Improvement plan
+
+The work queue after 1.0.0-rc.2. A scheduled task checks this file every 5 hours (from 22:50 Bangladesh time) and continues with the first task that isn't done.
+
+**Workflow for every task:** a branch `step/<task>` → make the change with tests and docs → open a PR → review it (a self-review comment that lists weak points) → fix them → wait for CI → merge → tick the box here, with the PR number, in the same PR or a follow-up commit → next task.
+
+**Status values:** `[ ]` pending, `[~]` in progress (branch named), `[x]` done (PR linked), `[?]` blocked on a decision (the question is written under the task, and the owner is asked).
+
+**Standing decisions (from the owner):**
+- The default pipe access stays the Windows default. Every security option documents, in its API docs and in docs/SECURITY.md, what it does, the risks of each choice, and a recommendation. The library offers flexible options and doesn't force them.
+- Scope: v1 improvements, then all of the v2 roadmap (DESIGN.md).
+- NuGet publishing is done later by the owner, from a separate account. Don't publish.
+- When a task needs a decision that the owner hasn't made, mark it `[?]`, write the question with a recommendation under it, and move on to the next task.
+
+## v1 improvements
+
+1. [ ] **Security options guide.** For every security setting (pipe access, peer validation and app rules, trusted hosts, handshake modes, message integrity, permissions, baseline protections, limits, presets): XML docs with behaviour, risks and recommendation; a "Choosing security settings" section in docs/SECURITY.md with a table of each option, its risks and when to use it.
+2. [ ] **Verifiable builds.** Build provenance attestations for the packages in CI (`actions/attest-build-provenance`), confirm Source Link and deterministic builds in the packed DLLs, and document how to verify a package (`gh attestation verify`) and how to sign commits.
+3. [ ] **Client event byte budget.** Bound received-but-unhandled events on the client by bytes as well as count (SECURITY.md known limit 7).
+4. [ ] **Pooled serializer API.** `IIpcBufferSerializer<T>` (serialize into an `IBufferWriter<byte>`) and a pooled byte lease (`IpcPayload`), opt-in, so large messages skip the last two copies. Adapters for System.Text.Json and Protobuf.
+5. [ ] **Faster event fan-out.** Reach at least 10k events/s to 100 subscribers on 4 cores (DESIGN.md Phase 4 target). Profile first; the candidates are encoding the event once and tagging per session, and cheaper per-subscriber writes.
+6. [ ] **AES-GCM on .NET Framework.** In WinIPC.Windows, an AES-GCM frame tag through CNG (`BCryptEncrypt`) for the netstandard2.0 build, so `Auto` picks AES-GCM there too.
+7. [ ] **Benchmark the remaining libraries.** Add UiPath.Ipc, MessagePipe.Interprocess and TinyIpc (broadcast) to the comparison harness, and update COMPARISON.md.
+
+## v2 roadmap (DESIGN.md)
+
+8. [ ] **Source generator for typed handlers and clients.** An interface in, a typed client proxy and a handler registration out; AOT-safe, no reflection.
+9. [ ] **Payload encryption.** An integrity mode that also encrypts payloads with AES-GCM (net8.0 and the CNG path), negotiated like `Auto`.
+10. [ ] **`PinnedHostKey` handshake.** The client pins the host's public key; the host proves possession in the handshake.
+11. [ ] **Action registry and implicit routing.** Resolve an action to a host without the caller naming the endpoint.
+12. [ ] **Activation.** Start the target when it isn't running (URI scheme, registered executable, or a custom `IActivator`).
+13. [ ] **Secure handle passing.** Send a Windows handle (file, section, event) to the peer by duplicating it into the peer's process, with permission checks.
+14. [ ] **Broker mode.** Broadcast between apps without a dedicated host process.
+15. [ ] **Client process hardening helper.** Opt-in mitigations for client processes (DLL search order, process mitigation policies).
+
+## Wrap-up
+
+16. [ ] **Release candidate.** Update DESIGN.md (status table), COMPARISON.md, BENCHMARKS.md, CHANGELOG.md and the version; a final review across all changes.
