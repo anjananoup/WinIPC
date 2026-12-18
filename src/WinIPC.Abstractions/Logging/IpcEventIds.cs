@@ -22,6 +22,8 @@ public static class IpcEventIds
     public const int HandshakeFailed = 2000;
     /// <summary>The handshake did not finish in time.</summary>
     public const int HandshakeTimeout = 2001;
+    /// <summary>The peer's OS identity was read.</summary>
+    public const int PeerIdentityResolved = 2002;
 
     /// <summary>A frame broke the protocol rules; the connection was closed.</summary>
     public const int ProtocolViolation = 3000;

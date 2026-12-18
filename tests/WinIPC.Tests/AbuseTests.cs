@@ -170,6 +170,8 @@ public class AbuseTests
 
             public IpcPeerInfo Peer => _inner.Peer;
 
+            public PeerIdentity ResolvePeerIdentity() => _inner.ResolvePeerIdentity();
+
             public void Dispose() => _inner.Dispose();
         }
 

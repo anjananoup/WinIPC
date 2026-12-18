@@ -25,6 +25,11 @@ public sealed class NamedPipeTransportOptions
     /// </summary>
     public bool AllowSharedPipeName { get; set; }
 
+    /// <summary>
+    /// Who may open the pipe (host only). Default <see cref="PipeAccess.NamedPipeDefault"/>. See <see cref="PipeAccess"/> for the modes.
+    /// </summary>
+    public PipeAccess Access { get; set; } = PipeAccess.NamedPipeDefault;
+
     /// <summary>The most pipe instances (connected clients plus one waiting instance). 1 to 255; 255 means unlimited. Default 255.</summary>
     public int MaxInstances { get; set; } = 255;
 
@@ -33,6 +38,11 @@ public sealed class NamedPipeTransportOptions
 
     internal void Validate()
     {
+        if (Access is null)
+        {
+            throw new ArgumentException("Access must not be null.");
+        }
+
         if (MaxInstances < 1 || MaxInstances > 255)
         {
             throw new ArgumentException("MaxInstances must be between 1 and 255.");

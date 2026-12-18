@@ -101,7 +101,7 @@ Hosts and clients each pass their own security settings. The library provides th
 
 | Setting | Options | Default |
 |---|---|---|
-| **PipeAccess**: who may open the pipe (enforced by Windows) | `NamedPipeDefault` (OS default permissions), `CurrentUser`, `CurrentSession` (logon SID), `Sddl("…")`, presets `ServiceHost(...)`, `PackagedApps(...)` | `NamedPipeDefault` |
+| **PipeAccess**: who may open the pipe (enforced by Windows) | `NamedPipeDefault` (OS default permissions), `CurrentUser()`, `CurrentSession()` (logon SID), `Users(sids…)` (service hosts), `Sddl("…")`; modifiers `.AllowPackages(pfns…)` and `.MinimumIntegrity(level)` | `NamedPipeDefault` |
 | **PeerValidation**: which apps are accepted after connecting | `None`, `AllowedApps(rules…)` (§5.2), `Custom(IPeerValidator)` | `None` |
 | **MessageIntegrity**: checks on every frame | `None`, `Hmac` (HMAC-SHA256 plus sequence numbers), `HmacAndEncrypt` (AES-GCM, net8.0 only) | `Hmac` |
 | **Handshake**: how the peer proves itself | `OsIdentity`, `ParentChild`, `PinnedHostKey`, `PreSharedKey`, `Custom(IHandshakeAuthenticator)` | `OsIdentity` |
@@ -127,7 +127,20 @@ These cost nothing and never break a legitimate setup. Each can only be turned o
 | `FILE_FLAG_FIRST_PIPE_INSTANCE` on the host's first instance | Detects a process that took the pipe name first | `AllowSharedPipeName = true` |
 | Frame size limits, handshake deadline, strict protocol state machine | Protection against DoS and malformed input | Limits can be changed, not removed |
 
-**About `NamedPipeDefault`:** the OS default permissions give full control to SYSTEM, administrators and the creator, and **read access to Everyone and Anonymous**. That suits same-user apps. Service hosts with normal-user clients need `ServiceHost(...)` or `Sddl(...)`, because the default doesn't give other users write access. `Build()` warns about combinations that are likely to be wrong.
+**About `NamedPipeDefault`:** the OS default permissions give full control to SYSTEM, administrators and the creator, and **read access to Everyone and Anonymous**. That suits same-user apps. Service hosts with normal-user clients need `Users(...)` or `Sddl(...)`, because the default doesn't give other users write access. `Build()` warns about combinations that are likely to be wrong.
+
+**PipeAccess as implemented (Phase 2).** Set on the host with `UseNamedPipes(o => o.Access = PipeAccess.CurrentUser())`; the `.Security(...)` facade and presets above arrive with Phase 3. The SDDL each mode builds:
+
+| Mode | DACL (every built mode starts with `D:P(D;;GA;;;NU)`, a protected DACL that denies network logons) |
+|---|---|
+| `CurrentUser()` | `(A;;GA;;;<host user SID>)` |
+| `CurrentSession()` | `(A;;GA;;;<host logon SID>)`: the same account's other sign-ins are denied |
+| `Users(sids…)` | `(A;;GA;;;<host user SID>)` plus `(A;;0x12019b;;;<sid>)` per client: read/write without `FILE_CREATE_PIPE_INSTANCE` |
+| `.AllowPackages(pfns…)` | adds `(A;;0x12019b;;;<AppContainer SID>)` per package and the label `S:(ML;;NWNR;;;LW)` |
+| `.MinimumIntegrity(level)` | label `S:(ML;;NWNR;;;<level>)` |
+| `Sddl("…")` | exactly as given; invalid SDDL stops the host from starting |
+
+Without a label, Windows treats the pipe as Medium with no-write-up, so Low-integrity and sandboxed clients can't write to it.
 
 ### 4.4 Agreeing on settings
 During the handshake, the host and client exchange their security requirements (integrity mode, handshake mode, chunk size, protocol version). **If the requirements conflict, the connection fails with a clear `IpcSecurityMismatch` error.** The library never quietly falls back to weaker security.
@@ -146,6 +159,8 @@ During the handshake, the host and client exchange their security requirements (
 | `UserSid`, `LogonSid`, `SessionId`, `IntegrityLevel`, `IsElevated` | Token and `GetNamedPipeClientSessionId` |
 | `ImagePath`, `ImageSha256` | `QueryFullProcessImageName` on a **process handle that stays open** |
 | `Signer` (thumbprint, subject, chain validity) | `WinVerifyTrust` first, then the signer certificate |
+
+Phase 2 collects every field above except `AppUserModelId`, `ImageSha256` and `Signer` (Phase 3, with the allowlist). The host reads the client's token by impersonating it briefly, which Windows allows only after data was read from the pipe, so identity is resolved right after the Hello frame. The client reads the host's process and, if allowed, its token, plus `PipeOwnerSid` (the account that created the pipe). Both sides keep the peer's process handle open for the life of the connection, so the PID can't be reused while the session lives. Identity is exposed as `IpcPeerInfo.Identity` (`ctx.Sender.Identity`, `session.Peer.Identity`).
 
 Collecting the basic fields is always done because it's cheap. Signature and hash checks run only when a rule needs them, and results are cached by file ID and SHA-256.
 
@@ -420,6 +435,16 @@ IpcResult<string> reply = await client.Requests.SendAsync("sys.ping", "hi",
 await client.Commands.SendAsync("ui.show", "Settings", IpcSerializers.Utf8String, requireAck: true);
 ```
 
+Implemented in Phase 2 (pipe permissions and peer identity):
+
+```csharp
+IpcHost host = new IpcHostBuilder("com.contoso.agent")
+    .UseNamedPipes(o => o.Access = PipeAccess.CurrentSession().AllowPackages("Contoso.Client_8wekyb3d8bbwe"))
+    .Build();
+host.Requests.Handle("whoami", IpcSerializers.Utf8String, IpcSerializers.Utf8String,
+    (string _, IpcRequestContext ctx) => ctx.Sender.Identity.PackageFamilyName ?? ctx.Sender.Identity.ImagePath ?? "?");
+```
+
 Planned for later phases (shape may change):
 
 ```csharp
@@ -454,8 +479,8 @@ host.Streams.OnFile("doc.upload", decide: ctx => ctx.Accept(), completed: f => {
 |---|---|---|
 | 0 | Repo scaffold, CI (build, test, AOT publish), analyzers, coding rules | Green CI on windows-latest |
 | 1 | Abstractions, framing, in-memory and named-pipe transports, **Request** and **Command**, logging, baseline protections | Round-trip and timeout tests; net48 and net8 AOT samples work |
-| 2 | Security configuration: PipeAccess modes, presets, agreement step, `PeerIdentity` collection | Remote, cross-user, Low-IL and squatting tests behave as configured |
-| 3 | Allowed-app rules, handshake modes, session key, per-frame HMAC, process liveness check, sender stamping, permissions | Handle-theft and replay tests are detected |
+| 2 | Security configuration: PipeAccess modes, `PeerIdentity` collection | Low-IL, access-denied and squatting tests behave as configured (remote and cross-user need extra machines or accounts; covered by the baseline flags and SDDL tests) |
+| 3 | `.Security(...)` facade and presets, agreement step, allowed-app rules, handshake modes, session key, per-frame HMAC, process liveness check, sender stamping, permissions | Handle-theft and replay tests are detected |
 | 4 | **Event** type: broadcast hub, sticky values, slow-consumer policy, rate limits, revocation | 100 clients × 10k events/s with no leaks |
 | 5 | **Stream** type: stream connection, 2 MB chunks, buffer pool, flow control, resume, file transfer API | 10 GB transfer; resume after a killed connection; path traversal tests |
 | 6 | System.Text.Json and Protobuf serializer adapters, MEL adapter | Zero trim and AOT warnings |

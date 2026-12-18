@@ -33,6 +33,18 @@ public sealed class WindowsFactAttribute : FactAttribute
     }
 }
 
+/// <summary>A theory that runs only on Windows.</summary>
+public sealed class WindowsTheoryAttribute : TheoryAttribute
+{
+    public WindowsTheoryAttribute()
+    {
+        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        {
+            Skip = "Requires Windows.";
+        }
+    }
+}
+
 /// <summary>A started host and a connected client over an in-memory transport.</summary>
 internal sealed class InMemoryPair : IDisposable
 {

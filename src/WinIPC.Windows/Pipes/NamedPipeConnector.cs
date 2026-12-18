@@ -76,6 +76,6 @@ internal static class NamedPipeConnector
         }
 
         int? processId = NativeMethods.GetNamedPipeServerProcessId(stream.SafePipeHandle, out uint pid) ? (int)pid : null;
-        return new NamedPipeConnection(stream, new IpcPeerInfo(processId, "pipe:" + endpoint));
+        return new NamedPipeConnection(stream, stream.SafePipeHandle, isServer: false, new IpcPeerInfo(processId, "pipe:" + endpoint));
     }
 }
