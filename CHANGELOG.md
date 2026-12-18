@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Security options guide.** Every security setting's API docs now say what it does, the risks of each choice and what we recommend. docs/SECURITY.md §4 "Choosing security settings" compares them in tables, with a starting point for each common situation. Defaults are unchanged.
+- **Received events are bounded by bytes.** New `IpcOptions.MaxQueuedReceivedEventBytes` (default 16 MB) caps the events waiting for local handlers, next to the existing count limit. Before, slow handlers and large events could hold up to 1024 × `MaxMessageSize` (4 GB). Closes known limit 7 in docs/SECURITY.md.
 - **Verifiable builds.** Each package DLL now embeds its debug symbols and a Source Link map to the exact commit. CI builds are deterministic and checked with `dotnet-validate`, and a CI job rebuilds them from a second checkout folder and requires identical DLLs. A new Release packages workflow records signed build provenance for every `.nupkg` (`gh attestation verify`). See docs/VERIFYING.md.
 
 ## 1.0.0-rc.2

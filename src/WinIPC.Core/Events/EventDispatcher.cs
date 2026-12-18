@@ -46,7 +46,7 @@ internal sealed class EventHandlerEntry<T> : EventHandlerEntry
 
 /// <summary>
 /// Local event handlers by topic, and one loop that runs them in the order events arrived. A slow handler delays later
-/// events; when the queue is full, new events are dropped and logged.
+/// events; when the queue is full (by count or by bytes), new events are dropped and logged.
 /// </summary>
 #pragma warning disable CA1001 // _stop is never disposed: handlers may still hold its token after Stop.
 internal sealed class EventDispatcher
@@ -60,12 +60,15 @@ internal sealed class EventDispatcher
     private readonly CancellationTokenSource _stop = new();
     private readonly IIpcLogger _logger;
     private readonly IpcOptions _options;
+    private readonly long _maxQueuedBytes;
+    private long _queuedBytes;
     private int _started;
 
     public EventDispatcher(IpcOptions options)
     {
         _options = options;
         _logger = options.Logger;
+        _maxQueuedBytes = options.MaxQueuedReceivedEventBytes;
         _queue = Channel.CreateBounded<QueuedEvent>(new BoundedChannelOptions(options.MaxQueuedReceivedEvents)
         {
             SingleReader = true,
@@ -145,9 +148,47 @@ internal sealed class EventDispatcher
             _ = Task.Run(LoopAsync);
         }
 
-        if (!_queue.Writer.TryWrite(new QueuedEvent(topic, sender, payload, bodyOffset, session)) && !_stop.IsCancellationRequested)
+        if (!TryReserve(payload.Length))
         {
-            _logger.Write(IpcLogLevel.Warning, IpcEventIds.EventDropped, $"Dropped an event on '{topic}' from {sender}: {_options.MaxQueuedReceivedEvents} received events are waiting for handlers.");
+            if (!_stop.IsCancellationRequested)
+            {
+                _logger.Write(IpcLogLevel.Warning, IpcEventIds.EventDropped, $"Dropped an event on '{topic}' from {sender}: received events of more than {_maxQueuedBytes} bytes are waiting for handlers.");
+            }
+
+            return;
+        }
+
+        if (!_queue.Writer.TryWrite(new QueuedEvent(topic, sender, payload, bodyOffset, session)))
+        {
+            Interlocked.Add(ref _queuedBytes, -payload.Length);
+            if (!_stop.IsCancellationRequested)
+            {
+                _logger.Write(IpcLogLevel.Warning, IpcEventIds.EventDropped, $"Dropped an event on '{topic}' from {sender}: {_options.MaxQueuedReceivedEvents} received events are waiting for handlers.");
+            }
+        }
+    }
+
+    /// <summary>Bytes of events queued or being handled. For tests.</summary>
+    internal long QueuedBytes => Interlocked.Read(ref _queuedBytes);
+
+    /// <summary>
+    /// Counts an event against the byte budget. An event that doesn't fit is refused, except when nothing is queued, so
+    /// one event larger than the budget can still get through.
+    /// </summary>
+    private bool TryReserve(int size)
+    {
+        while (true)
+        {
+            long current = Interlocked.Read(ref _queuedBytes);
+            if (current > 0 && current + size > _maxQueuedBytes)
+            {
+                return false;
+            }
+
+            if (Interlocked.CompareExchange(ref _queuedBytes, current + size, current) == current)
+            {
+                return true;
+            }
         }
     }
 
@@ -174,10 +215,18 @@ internal sealed class EventDispatcher
             {
                 while (_queue.Reader.TryRead(out QueuedEvent? item))
                 {
-                    var context = new IpcEventContext(item.Topic, item.Sender, item.Session);
-                    foreach (EventHandlerEntry entry in Snapshot(item.Topic))
+                    try
                     {
-                        await RunAsync(entry, item, context, token).ConfigureAwait(false);
+                        var context = new IpcEventContext(item.Topic, item.Sender, item.Session);
+                        foreach (EventHandlerEntry entry in Snapshot(item.Topic))
+                        {
+                            await RunAsync(entry, item, context, token).ConfigureAwait(false);
+                        }
+                    }
+                    finally
+                    {
+                        // The payload stays referenced until its handlers are done, so it counts until then.
+                        Interlocked.Add(ref _queuedBytes, -item.Payload.Length);
                     }
                 }
             }
