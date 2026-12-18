@@ -20,6 +20,7 @@ namespace WinIPC.Protocol;
 /// 24 timeoutMs       4
 /// 28 payloadLength   4
 /// 32 action (UTF-8), then payload
+/// then, once the session has keys, a 16-byte HMAC tag over everything above
 /// </code>
 /// </summary>
 internal static class FrameCodec
@@ -56,10 +57,11 @@ internal static class FrameCodec
     }
 
     /// <summary>Builds one complete frame in a single buffer, so it can be written with one call.</summary>
-    public static byte[] Encode(FrameKind kind, FrameFlags flags, long sequence, long correlationId, uint timeoutMs, byte[]? action, ReadOnlySpan<byte> payload)
+    public static byte[] Encode(FrameKind kind, FrameFlags flags, long sequence, long correlationId, uint timeoutMs, byte[]? action, ReadOnlySpan<byte> payload, FrameMac? mac = null)
     {
         int actionLength = action?.Length ?? 0;
-        byte[] buffer = new byte[HeaderSize + actionLength + payload.Length];
+        int frameLength = HeaderSize + actionLength + payload.Length;
+        byte[] buffer = new byte[frameLength + (mac is null ? 0 : FrameMac.TagSize)];
         Span<byte> span = buffer;
 
         span[0] = MagicW;
@@ -79,6 +81,7 @@ internal static class FrameCodec
         }
 
         payload.CopyTo(span.Slice(HeaderSize + actionLength));
+        mac?.Sign(buffer, frameLength);
         return buffer;
     }
 
@@ -88,7 +91,8 @@ internal static class FrameCodec
     /// </summary>
     /// <exception cref="IpcProtocolViolationException">The frame is malformed or too large.</exception>
     /// <exception cref="EndOfStreamException">The stream ended in the middle of a frame.</exception>
-    public static async Task<Frame?> ReadAsync(Stream stream, byte[] headerBuffer, int maxPayloadLength, CancellationToken cancellationToken)
+    /// <exception cref="IpcFrameAuthenticationException">The frame's HMAC tag is wrong.</exception>
+    public static async Task<Frame?> ReadAsync(Stream stream, byte[] headerBuffer, int maxPayloadLength, CancellationToken cancellationToken, FrameMac? mac = null)
     {
         int first = await ReadAtLeastAsync(stream, headerBuffer, 0, HeaderSize, cancellationToken).ConfigureAwait(false);
         if (first == 0)
@@ -103,11 +107,32 @@ internal static class FrameCodec
 
         Header header = ParseHeader(headerBuffer, maxPayloadLength);
 
-        string action = string.Empty;
-        if (header.ActionLength > 0)
+        byte[] actionBytes = header.ActionLength == 0 ? Array.Empty<byte>() : new byte[header.ActionLength];
+        if (actionBytes.Length > 0)
         {
-            byte[] actionBytes = new byte[header.ActionLength];
             await ReadExactlyAsync(stream, actionBytes, cancellationToken).ConfigureAwait(false);
+        }
+
+        byte[] payload = header.PayloadLength == 0 ? Array.Empty<byte>() : new byte[header.PayloadLength];
+        if (payload.Length > 0)
+        {
+            await ReadExactlyAsync(stream, payload, cancellationToken).ConfigureAwait(false);
+        }
+
+        // Check the tag before anything in the frame is interpreted.
+        if (mac is not null)
+        {
+            byte[] tag = new byte[FrameMac.TagSize];
+            await ReadExactlyAsync(stream, tag, cancellationToken).ConfigureAwait(false);
+            if (!mac.Verify(headerBuffer, actionBytes, payload, tag))
+            {
+                throw new IpcFrameAuthenticationException();
+            }
+        }
+
+        string action = string.Empty;
+        if (actionBytes.Length > 0)
+        {
             try
             {
                 action = StrictUtf8.GetString(actionBytes);
@@ -116,12 +141,6 @@ internal static class FrameCodec
             {
                 throw new IpcProtocolViolationException("The action name is not valid UTF-8.");
             }
-        }
-
-        byte[] payload = header.PayloadLength == 0 ? Array.Empty<byte>() : new byte[header.PayloadLength];
-        if (payload.Length > 0)
-        {
-            await ReadExactlyAsync(stream, payload, cancellationToken).ConfigureAwait(false);
         }
 
         return new Frame(header.Kind, header.Flags, header.Sequence, header.CorrelationId, header.TimeoutMs, action, payload);

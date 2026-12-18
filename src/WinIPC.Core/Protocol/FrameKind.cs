@@ -11,6 +11,8 @@ internal enum FrameKind : byte
     Cancel = 5,
     Goodbye = 6,
     ProtocolError = 7,
+    HelloProof = 8,
+    HelloDone = 9,
 
     // Request
     Request = 16,
@@ -28,10 +30,13 @@ internal static class FrameKindExtensions
     public static bool IsKnown(this FrameKind kind) => kind switch
     {
         FrameKind.Hello or FrameKind.HelloAck or FrameKind.Ping or FrameKind.Pong or FrameKind.Cancel
-            or FrameKind.Goodbye or FrameKind.ProtocolError or FrameKind.Request or FrameKind.Response
+            or FrameKind.Goodbye or FrameKind.ProtocolError or FrameKind.HelloProof or FrameKind.HelloDone or FrameKind.Request or FrameKind.Response
             or FrameKind.Command or FrameKind.CommandAck => true,
         _ => false,
     };
 
     public static bool IsControl(this FrameKind kind) => (byte)kind < 16;
+
+    public static bool IsHandshake(this FrameKind kind)
+        => kind is FrameKind.Hello or FrameKind.HelloAck or FrameKind.HelloProof or FrameKind.HelloDone;
 }

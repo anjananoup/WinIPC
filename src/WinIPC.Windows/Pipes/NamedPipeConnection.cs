@@ -8,7 +8,7 @@ namespace WinIPC.Windows.Pipes;
 #if NET8_0_OR_GREATER
 [System.Runtime.Versioning.SupportedOSPlatform("windows")]
 #endif
-internal sealed class NamedPipeConnection : IIpcConnection, IIpcPeerInspector
+internal sealed class NamedPipeConnection : IIpcConnection, IIpcPeerInspector, IIpcPeerLiveness
 {
     private readonly SafePipeHandle _pipe;
     private readonly bool _isServer;
@@ -18,6 +18,7 @@ internal sealed class NamedPipeConnection : IIpcConnection, IIpcPeerInspector
     private readonly object _lock = new();
     private SafeProcessHandle? _peerProcess;
     private volatile string? _verifiedImagePath;
+    private DateTimeOffset? _exitedAt;
     private bool _disposed;
 
     public NamedPipeConnection(Stream stream, SafePipeHandle pipe, bool isServer, IpcPeerInfo peer)
@@ -91,6 +92,28 @@ internal sealed class NamedPipeConnection : IIpcConnection, IIpcPeerInspector
         catch (Exception ex) when (ex is ObjectDisposedException or EntryPointNotFoundException or DllNotFoundException)
         {
             return new PeerIdentity(processId: Peer.ProcessId);
+        }
+    }
+
+    /// <summary>Checked on every inbound frame: one non-blocking wait on the process handle kept since the handshake.</summary>
+    public DateTimeOffset? GetPeerExitTime()
+    {
+        lock (_lock)
+        {
+            if (_exitedAt is not null || _peerProcess is null || _disposed)
+            {
+                return _exitedAt;
+            }
+
+            try
+            {
+                _exitedAt = WindowsSecurity.GetExitTime(_peerProcess);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            return _exitedAt;
         }
     }
 

@@ -21,6 +21,24 @@ public sealed class IpcSecurityOptions
         set => _peerValidator = value;
     }
 
+    /// <summary>How the peers prove themselves during the handshake. Default <see cref="IpcHandshake.OsIdentity"/>. Must match on both sides.</summary>
+    public IpcHandshake Handshake { get; set; } = IpcHandshake.OsIdentity;
+
+    /// <summary>Checks on every frame after the handshake. Default <see cref="IpcMessageIntegrity.Hmac"/>. Must match on both sides.</summary>
+    public IpcMessageIntegrity MessageIntegrity { get; set; } = IpcMessageIntegrity.Hmac;
+
+    /// <summary>
+    /// Close the session when frames keep arriving after the peer's process exited, which means another process holds its
+    /// connection handle. Needs a transport that tracks the peer process (named pipes). Default true.
+    /// </summary>
+    public bool CheckPeerLiveness { get; set; } = true;
+
+    /// <summary>
+    /// How long after the peer exited its already-sent frames are still accepted (they may sit in the pipe buffer).
+    /// Default 2 seconds.
+    /// </summary>
+    public TimeSpan PeerExitGracePeriod { get; set; } = TimeSpan.FromSeconds(2);
+
     /// <summary>Sets <see cref="PeerValidator"/> to a list of allowed-app rules.</summary>
     public IpcSecurityOptions AllowedApps(Action<IpcAppRules> configure)
     {
@@ -63,6 +81,24 @@ public sealed class IpcSecurityOptions
 
     /// <summary>The permission requirements, in the order they were added.</summary>
     public IReadOnlyList<KeyValuePair<string, string>> RequiredPermissions => _required;
+
+    internal void Validate()
+    {
+        if (Handshake is null)
+        {
+            throw new ArgumentException("Security.Handshake must not be null.");
+        }
+
+        if (MessageIntegrity is not (IpcMessageIntegrity.None or IpcMessageIntegrity.Hmac))
+        {
+            throw new ArgumentException("Security.MessageIntegrity is not a known value.");
+        }
+
+        if (PeerExitGracePeriod < TimeSpan.Zero || PeerExitGracePeriod > TimeSpan.FromMinutes(1))
+        {
+            throw new ArgumentException("Security.PeerExitGracePeriod must be between 0 and 1 minute.");
+        }
+    }
 
     /// <summary>The first permission the action needs that the check fails, or null if all pass.</summary>
     internal string? FindMissingPermission(string action, Func<string, bool> has)

@@ -62,6 +62,7 @@ public class IpcOptions
 
     internal virtual void Validate()
     {
+        Security.Validate();
         if (Logger is null)
         {
             throw new ArgumentException("Logger must not be null.");
@@ -116,6 +117,12 @@ public sealed class IpcHostOptions : IpcOptions
     /// </summary>
     public int MaxPendingHandshakes { get; set; } = 32;
 
+    /// <summary>How long a secret from <c>IpcHost.PrepareChild</c> stays valid if the child never connects. Default 60 seconds.</summary>
+    public TimeSpan ChildConnectTimeout { get; set; } = TimeSpan.FromSeconds(60);
+
+    /// <summary>Finds the pending child launch for a connecting process (set by the host).</summary>
+    internal Func<int?, IpcChildLaunch?>? FindChildLaunch { get; set; }
+
     internal override void Validate()
     {
         base.Validate();
@@ -128,6 +135,8 @@ public sealed class IpcHostOptions : IpcOptions
         {
             throw new ArgumentException("MaxPendingHandshakes must be at least 1.");
         }
+
+        RequirePositive(ChildConnectTimeout, nameof(ChildConnectTimeout));
     }
 }
 
@@ -141,5 +150,9 @@ public sealed class IpcClientOptions : IpcOptions
     {
         base.Validate();
         RequirePositive(ConnectTimeout, nameof(ConnectTimeout));
+        if (Security.Handshake.Mode == IpcHandshakeMode.ParentChild && Security.Handshake.Key is null)
+        {
+            throw new ArgumentException("A child process uses the parent-child handshake through IpcClientBuilder.UseParentSecret().");
+        }
     }
 }

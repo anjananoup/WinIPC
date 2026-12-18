@@ -21,7 +21,6 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
 {
     /// <summary>Allowance on top of MaxMessageSize for protocol data in result payloads (status, error code, message).</summary>
     private const int ResultOverhead = 4096;
-    private const int HandshakeMaxPayload = 1024;
 
     private static long s_nextId;
 
@@ -43,6 +42,8 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     private readonly int _maxQueuedControlFrames;
 
     private IpcPeerCheck? _check;
+    private FrameMac? _mac;
+    private IIpcPeerLiveness? _liveness;
     private IpcPeerDecision? _decision;
     private IIpcPeerValidator? _validatedWith;
     private long _nextCorrelationId;
@@ -81,6 +82,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         _maxQueuedControlFrames = Math.Max(1024, options.MaxQueuedOutgoingFrames + options.MaxConcurrentRequests);
         Id = Interlocked.Increment(ref s_nextId);
         Peer = connection.Peer;
+        _liveness = connection as IIpcPeerLiveness;
     }
 
     public long Id { get; }
@@ -111,7 +113,9 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
 
     // ---------------------------------------------------------------- handshake
 
-    /// <summary>Client side: sends Hello and waits for HelloAck.</summary>
+    /// <summary>
+    /// Client side: checks the host, then Hello → HelloAck (host proof) → HelloProof → HelloDone (session secret).
+    /// </summary>
     public async Task ClientHandshakeAsync(CancellationToken cancellationToken)
     {
         ResolvePeerIdentity();
@@ -126,37 +130,102 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                     throw new IpcHandshakeException("The host is not trusted: " + decision.Reason);
                 }
 
-                await WriteDirectAsync(FrameKind.Hello, Handshake.EncodeHello(_options.MaxMessageSize, 0, _options.AppName), token).ConfigureAwait(false);
-                Frame frame = await ReadHandshakeFrameAsync(FrameKind.HelloAck, token).ConfigureAwait(false);
-                HandshakeMessage ack = Handshake.Decode(frame.Payload, FrameKind.HelloAck);
-                if (ack.First != 1)
+                IpcHandshake handshake = _options.Security.Handshake;
+                IpcMessageIntegrity integrity = _options.Security.MessageIntegrity;
+                byte[] clientNonce = HandshakeCrypto.RandomBytes(Handshake.NonceSize);
+                byte[] hello = Handshake.EncodeHello(new HelloMessage(FrameCodec.ProtocolVersion, _options.MaxMessageSize, 0, handshake.Mode, integrity, clientNonce, _options.AppName));
+                await WriteDirectAsync(FrameKind.Hello, hello, token).ConfigureAwait(false);
+
+                Frame ackFrame = await ReadHandshakeFrameAsync(FrameKind.HelloAck, token).ConfigureAwait(false);
+                HelloAckMessage ack = Handshake.DecodeHelloAck(ackFrame.Payload);
+                if (ack.Status == Handshake.RejectedMismatch)
+                {
+                    _logger.Write(IpcLogLevel.Warning, IpcEventIds.SecurityMismatch, $"Security settings don't match the host's: {ack.Text}");
+                    throw new IpcSecurityMismatchException("The host's security settings don't match: " + ack.Text);
+                }
+
+                if (ack.Status != Handshake.Accepted)
                 {
                     throw new IpcHandshakeException("The host rejected the connection: " + ack.Text);
                 }
 
+                if (ack.Mode != handshake.Mode || ack.Integrity != integrity)
+                {
+                    throw new IpcSecurityMismatchException($"The host uses {ack.Mode}/{ack.Integrity}; this client uses {handshake.Mode}/{integrity}.");
+                }
+
+                // The host proves itself first, so a fake host learns nothing about our key.
+                byte[] helloHash = HandshakeCrypto.Hash(hello);
+                var hostContext = new IpcHandshakeContext(IpcPeerRole.Host, Peer, clientNonce, ack.Nonce, helloHash);
+                bool hostOk = handshake.Mode switch
+                {
+                    IpcHandshakeMode.PreSharedKey or IpcHandshakeMode.ParentChild
+                        => HandshakeCrypto.FixedTimeEquals(ack.Auth, HandshakeCrypto.HostProof(handshake.Key!, hello, ack.Nonce)),
+                    IpcHandshakeMode.Custom => Authenticate(() => handshake.Authenticator!.VerifyHostProof(hostContext, ack.Auth)),
+                    _ => ack.Auth.Length == 0,
+                };
+                if (!hostOk)
+                {
+                    _logger.Write(IpcLogLevel.Warning, IpcEventIds.HandshakeProofFailed, $"Host {Peer} failed the {handshake.Mode} proof.");
+                    throw new IpcHandshakeException($"The host failed the {handshake.Mode} proof.");
+                }
+
+                byte[] transcript = HandshakeCrypto.Hash(hello, ackFrame.Payload);
+                var clientContext = new IpcHandshakeContext(IpcPeerRole.Host, Peer, clientNonce, ack.Nonce, transcript);
+                byte[] proof = handshake.Mode switch
+                {
+                    IpcHandshakeMode.PreSharedKey or IpcHandshakeMode.ParentChild => HandshakeCrypto.ClientProof(handshake.Key!, transcript),
+                    IpcHandshakeMode.Custom => Authenticate(() => handshake.Authenticator!.CreateClientProof(clientContext)) ?? Array.Empty<byte>(),
+                    _ => Array.Empty<byte>(),
+                };
+                await WriteDirectAsync(FrameKind.HelloProof, Handshake.EncodeProof(proof), token).ConfigureAwait(false);
+
+                Frame doneFrame = await ReadHandshakeFrameAsync(FrameKind.HelloDone, token).ConfigureAwait(false);
+                (byte status, byte[] hostSecret, string text) = Handshake.DecodeDone(doneFrame.Payload);
+                if (status != Handshake.Accepted)
+                {
+                    throw new IpcHandshakeException("The host rejected the connection: " + text);
+                }
+
+                byte[]? modeSecret = handshake.Mode == IpcHandshakeMode.Custom ? Authenticate(() => handshake.Authenticator!.GetSessionSecret(clientContext)) : handshake.Key;
+                EnableIntegrity(integrity, hostSecret, transcript, modeSecret, isHost: false);
                 _peerMaxMessageSize = ack.MaxMessageSize;
                 PeerAppName = ack.Text;
             },
             cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>Host side: waits for Hello and answers with HelloAck. Rejects when <paramref name="rejectReason"/> is set.</summary>
+    /// <summary>
+    /// Host side: Hello → checks (limit, version, settings, peer rules) → HelloAck → HelloProof → HelloDone.
+    /// Rejects when <paramref name="rejectReason"/> is set.
+    /// </summary>
     public async Task HostHandshakeAsync(string? rejectReason, CancellationToken cancellationToken)
     {
         await RunHandshakeAsync(
             async token =>
             {
-                Frame frame = await ReadHandshakeFrameAsync(FrameKind.Hello, token).ConfigureAwait(false);
+                Frame helloFrame = await ReadHandshakeFrameAsync(FrameKind.Hello, token).ConfigureAwait(false);
 
                 // Windows lets a pipe server read the client's token only after the client has sent data.
                 ResolvePeerIdentity();
-                HandshakeMessage hello = Handshake.Decode(frame.Payload, FrameKind.Hello);
+                HelloMessage hello = Handshake.DecodeHello(helloFrame.Payload);
                 PeerAppName = hello.Text;
 
+                IpcHandshake handshake = _options.Security.Handshake;
+                IpcMessageIntegrity integrity = _options.Security.MessageIntegrity;
+                byte status = Handshake.Rejected;
                 string? reason = rejectReason;
-                if (reason is null && hello.First != FrameCodec.ProtocolVersion)
+                if (reason is null && hello.Version != FrameCodec.ProtocolVersion)
                 {
-                    reason = $"Unsupported protocol version {hello.First}; the host supports version {FrameCodec.ProtocolVersion}.";
+                    reason = $"Unsupported protocol version {hello.Version}; the host supports version {FrameCodec.ProtocolVersion}.";
+                }
+
+                if (reason is null && (hello.Mode != handshake.Mode || hello.Integrity != integrity))
+                {
+                    // Never fall back to the weaker side's settings. Saying what the host expects helps fix the setup.
+                    status = Handshake.RejectedMismatch;
+                    reason = $"the host uses handshake {handshake.Mode} with integrity {integrity}; the client asked for {hello.Mode} with {hello.Integrity}.";
+                    _logger.Write(IpcLogLevel.Warning, IpcEventIds.SecurityMismatch, $"Rejected {Peer}: {reason}");
                 }
 
                 if (reason is null)
@@ -172,16 +241,104 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                     }
                 }
 
+                byte[]? key = null;
+                IpcChildLaunch? launch = null;
+                if (reason is null && handshake.Mode == IpcHandshakeMode.ParentChild)
+                {
+                    launch = (_options as IpcHostOptions)?.FindChildLaunch?.Invoke(Peer.ProcessId);
+                    key = launch?.Secret;
+                    if (key is null)
+                    {
+                        _logger.Write(IpcLogLevel.Warning, IpcEventIds.HandshakeProofFailed, $"Rejected {Peer}: no pending child launch for this process.");
+                        reason = "This process was not started by the host.";
+                    }
+                }
+                else if (handshake.Mode == IpcHandshakeMode.PreSharedKey)
+                {
+                    key = handshake.Key;
+                }
+
+                byte[] hostNonce = HandshakeCrypto.RandomBytes(Handshake.NonceSize);
                 if (reason is not null)
                 {
-                    await WriteDirectAsync(FrameKind.HelloAck, Handshake.EncodeHelloAck(false, _options.MaxMessageSize, 0, reason), token).ConfigureAwait(false);
+                    await WriteDirectAsync(FrameKind.HelloAck, Handshake.EncodeHelloAck(new HelloAckMessage(status, _options.MaxMessageSize, 0, handshake.Mode, integrity, hostNonce, Array.Empty<byte>(), reason)), token).ConfigureAwait(false);
+                    if (status == Handshake.RejectedMismatch)
+                    {
+                        throw new IpcSecurityMismatchException("Rejected the client: " + reason);
+                    }
+
                     throw new IpcHandshakeException("Rejected the client: " + reason);
                 }
 
+                var hostContext = new IpcHandshakeContext(IpcPeerRole.Client, Peer, hello.Nonce, hostNonce, HandshakeCrypto.Hash(helloFrame.Payload));
+                byte[] hostProof = handshake.Mode switch
+                {
+                    IpcHandshakeMode.PreSharedKey or IpcHandshakeMode.ParentChild => HandshakeCrypto.HostProof(key!, helloFrame.Payload, hostNonce),
+                    IpcHandshakeMode.Custom => Authenticate(() => handshake.Authenticator!.CreateHostProof(hostContext)) ?? Array.Empty<byte>(),
+                    _ => Array.Empty<byte>(),
+                };
+                byte[] ack = Handshake.EncodeHelloAck(new HelloAckMessage(Handshake.Accepted, _options.MaxMessageSize, 0, handshake.Mode, integrity, hostNonce, hostProof, _options.AppName));
+                await WriteDirectAsync(FrameKind.HelloAck, ack, token).ConfigureAwait(false);
+
+                Frame proofFrame = await ReadHandshakeFrameAsync(FrameKind.HelloProof, token).ConfigureAwait(false);
+                byte[] proof = Handshake.DecodeProof(proofFrame.Payload);
+                byte[] transcript = HandshakeCrypto.Hash(helloFrame.Payload, ack);
+                var clientContext = new IpcHandshakeContext(IpcPeerRole.Client, Peer, hello.Nonce, hostNonce, transcript);
+                bool clientOk = handshake.Mode switch
+                {
+                    IpcHandshakeMode.PreSharedKey or IpcHandshakeMode.ParentChild => HandshakeCrypto.FixedTimeEquals(proof, HandshakeCrypto.ClientProof(key!, transcript)),
+                    IpcHandshakeMode.Custom => Authenticate(() => handshake.Authenticator!.VerifyClientProof(clientContext, proof)),
+                    _ => proof.Length == 0,
+                };
+
+                // A child secret works once: a second connection with the same secret is refused.
+                if (clientOk && launch is not null && !launch.TryConsume())
+                {
+                    clientOk = false;
+                }
+
+                if (!clientOk)
+                {
+                    _logger.Write(IpcLogLevel.Warning, IpcEventIds.HandshakeProofFailed, $"Rejected {Peer}: it failed the {handshake.Mode} proof.");
+                    await WriteDirectAsync(FrameKind.HelloDone, Handshake.EncodeDone(Handshake.Rejected, Array.Empty<byte>(), "The handshake proof is wrong."), token).ConfigureAwait(false);
+                    throw new IpcHandshakeException($"The client failed the {handshake.Mode} proof.");
+                }
+
+                byte[] hostSecret = HandshakeCrypto.RandomBytes(Handshake.SecretSize);
+                await WriteDirectAsync(FrameKind.HelloDone, Handshake.EncodeDone(Handshake.Accepted, hostSecret, string.Empty), token).ConfigureAwait(false);
+
+                byte[]? modeSecret = handshake.Mode == IpcHandshakeMode.Custom ? Authenticate(() => handshake.Authenticator!.GetSessionSecret(clientContext)) : key;
+                EnableIntegrity(integrity, hostSecret, transcript, modeSecret, isHost: true);
                 _peerMaxMessageSize = hello.MaxMessageSize;
-                await WriteDirectAsync(FrameKind.HelloAck, Handshake.EncodeHelloAck(true, _options.MaxMessageSize, 0, _options.AppName), token).ConfigureAwait(false);
             },
             cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Runs custom authenticator code. Its exceptions become handshake failures.</summary>
+    private T Authenticate<T>(Func<T> call)
+    {
+        try
+        {
+            return call();
+        }
+        catch (Exception ex) when (ex is not IpcHandshakeException and not OperationCanceledException)
+        {
+            _logger.Write(IpcLogLevel.Error, IpcEventIds.HandshakeProofFailed, $"The handshake authenticator failed for {Peer}.", ex);
+            throw new IpcHandshakeException("The handshake authenticator failed: " + ex.GetType().Name, ex);
+        }
+    }
+
+    /// <summary>Derives the per-direction keys. Frames after the handshake carry an HMAC tag from here on.</summary>
+    private void EnableIntegrity(IpcMessageIntegrity integrity, byte[] hostSecret, byte[] transcript, byte[]? modeSecret, bool isHost)
+    {
+        if (integrity != IpcMessageIntegrity.Hmac)
+        {
+            return;
+        }
+
+        byte[] sessionKey = HandshakeCrypto.SessionKey(hostSecret, transcript, modeSecret);
+        (byte[] clientToHost, byte[] hostToClient) = HandshakeCrypto.DirectionKeys(sessionKey);
+        _mac = isHost ? new FrameMac(hostToClient, clientToHost) : new FrameMac(clientToHost, hostToClient);
     }
 
     private async Task RunHandshakeAsync(Func<CancellationToken, Task> body, CancellationToken cancellationToken)
@@ -299,7 +456,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
 
     private async Task<Frame> ReadHandshakeFrameAsync(FrameKind expected, CancellationToken cancellationToken)
     {
-        Frame? frame = await FrameCodec.ReadAsync(_stream, _headerBuffer, HandshakeMaxPayload, cancellationToken).ConfigureAwait(false)
+        Frame? frame = await FrameCodec.ReadAsync(_stream, _headerBuffer, Handshake.MaxPayload, cancellationToken).ConfigureAwait(false)
             ?? throw new IpcHandshakeException("The peer closed the connection during the handshake.");
         ValidateSequence(frame);
         if (frame.Kind != expected)
@@ -425,13 +582,19 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
             int maxPayload = _options.MaxMessageSize + ResultOverhead;
             while (true)
             {
-                Frame? frame = await FrameCodec.ReadAsync(_stream, _headerBuffer, maxPayload, _lifetime.Token).ConfigureAwait(false);
+                Frame? frame = await FrameCodec.ReadAsync(_stream, _headerBuffer, maxPayload, _lifetime.Token, _mac).ConfigureAwait(false);
                 if (frame is null)
                 {
                     break;
                 }
 
                 ValidateSequence(frame);
+                if (PeerExitedLongAgo())
+                {
+                    reason = IpcDisconnectReason.PeerProcessExited;
+                    break;
+                }
+
                 Volatile.Write(ref _lastReceivedMs, MonotonicClock.NowMs);
                 IpcDisconnectReason? stop = HandleFrame(frame);
                 if (stop is IpcDisconnectReason r)
@@ -463,6 +626,27 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         }
 
         Close(reason, error);
+    }
+
+    /// <summary>
+    /// True when the authenticated peer process exited more than the grace period ago, yet frames still arrive: another
+    /// process holds its connection handle. Frames sent just before a normal exit (still in the pipe buffer) are accepted.
+    /// </summary>
+    private bool PeerExitedLongAgo()
+    {
+        if (_liveness is null || !_options.Security.CheckPeerLiveness)
+        {
+            return false;
+        }
+
+        DateTimeOffset? exited = _liveness.GetPeerExitTime();
+        if (exited is null || DateTimeOffset.UtcNow - exited.Value <= _options.Security.PeerExitGracePeriod)
+        {
+            return false;
+        }
+
+        _logger.Write(IpcLogLevel.Warning, IpcEventIds.PeerProcessExited, $"Closing session {Id}: {Peer} exited at {exited.Value:O} but frames keep arriving. Another process may hold its connection handle.");
+        return true;
     }
 
     private IpcDisconnectReason? HandleFrame(Frame frame)
@@ -569,7 +753,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     {
         try
         {
-            byte[] bytes = FrameCodec.Encode(frame.Kind, frame.Flags, ++_sendSequence, frame.CorrelationId, frame.TimeoutMs, frame.Action, frame.Payload);
+            byte[] bytes = FrameCodec.Encode(frame.Kind, frame.Flags, ++_sendSequence, frame.CorrelationId, frame.TimeoutMs, frame.Action, frame.Payload, _mac);
             await _stream.WriteAsync(bytes, 0, bytes.Length, _lifetime.Token).ConfigureAwait(false);
             await _stream.FlushAsync(_lifetime.Token).ConfigureAwait(false);
             Volatile.Write(ref _lastSentMs, MonotonicClock.NowMs);

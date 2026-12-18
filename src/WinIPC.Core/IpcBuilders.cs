@@ -104,6 +104,27 @@ public sealed class IpcClientBuilder
         return this;
     }
 
+    /// <summary>
+    /// Uses the parent-child handshake with the secret the parent host handed to this process (see
+    /// <c>IpcHost.PrepareChild</c>). Reads it from the inherited pipe named in the
+    /// <see cref="IpcChildLaunch.EnvironmentVariable"/> environment variable, then clears the variable so processes this
+    /// one starts don't see it.
+    /// </summary>
+    public IpcClientBuilder UseParentSecret()
+    {
+        string? handle = Environment.GetEnvironmentVariable(IpcChildLaunch.EnvironmentVariable);
+        IpcClientBuilder result = UseParentSecret(handle!);
+        Environment.SetEnvironmentVariable(IpcChildLaunch.EnvironmentVariable, null);
+        return result;
+    }
+
+    /// <summary>Uses the parent-child handshake with the secret behind this inherited pipe handle.</summary>
+    public IpcClientBuilder UseParentSecret(string handleArgument)
+    {
+        Options.Security.Handshake = IpcHandshake.ParentChildClient(IpcParentSecret.Read(handleArgument));
+        return this;
+    }
+
     /// <summary>Connects only to a host that matches at least one of these rules (checked before anything is sent).</summary>
     public IpcClientBuilder TrustHosts(Action<IpcAppRules> configure)
     {
