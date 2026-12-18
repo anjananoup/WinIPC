@@ -69,9 +69,9 @@ src/
   WinIPC.Abstractions        interfaces, identity model, security policy, IIpcLogger (no dependencies)
   WinIPC.Core                framing, protocol, sessions, dispatcher, broadcast hub, stream engine
   WinIPC.Windows             P/Invoke: pipes, tokens, package identity, WinVerifyTrust, process info
-  WinIPC.Serialization.Protobuf / .MessagePack / .SystemTextJson   (source-gen adapters)
+  WinIPC.Serialization.Protobuf / .SystemTextJson   (source-gen adapters; MessagePack in v2)
   WinIPC.Logging.Extensions  Microsoft.Extensions.Logging adapter
-  WinIPC.Generators          (optional) typed handler and client source generator
+  WinIPC.Generators          (v2) typed handler and client source generator
 tests/
   WinIPC.Tests               unit tests (in-memory transport)
   WinIPC.IntegrationTests    real pipes, Windows only
@@ -189,7 +189,7 @@ Trust is tied to the **connection and a session key**, never to a PID.
 |---|---|---|
 | `OsIdentity` | OS identity only. After the checks pass, the host sends a random session key over the pipe. | Default; service hosts |
 | `ParentChild` | A one-time secret passed through an **inherited handle** to a process the host starts | Host-owned helper processes (strongest) |
-| `PinnedHostKey` | The client verifies the host's ECDsa signature over its nonce and the handshake transcript | Clients that must avoid fake hosts |
+| `PinnedHostKey` *(v2)* | The client verifies the host's ECDsa signature over its nonce and the handshake transcript | Clients that must avoid fake hosts |
 | `PreSharedKey` | Mutual HMAC challenge with a key provisioned at install time | Several apps from one vendor |
 | `Custom` | `IHandshakeAuthenticator` | Anything else |
 
