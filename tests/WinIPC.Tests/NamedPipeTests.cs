@@ -124,4 +124,39 @@ public class NamedPipeTests
         var transport = new NamedPipeTransport();
         Assert.Throws<PlatformNotSupportedException>(() => transport.Listen("x"));
     }
+
+    [WindowsFact]
+    public async Task Files_travel_both_ways_over_a_named_pipe_stream_connection()
+    {
+        string name = NewPipeName();
+        string folder = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "winipc-pipe-" + Guid.NewGuid().ToString("N"));
+        System.IO.Directory.CreateDirectory(folder);
+        try
+        {
+            byte[] data = new byte[(5 * 1024 * 1024) + 321]; // three 2 MB chunks, the last one short
+            new Random(7).NextBytes(data);
+            string source = System.IO.Path.Combine(folder, "source.bin");
+            System.IO.File.WriteAllBytes(source, data);
+
+            using IpcHost host = new IpcHostBuilder(name).UseNamedPipes().Build();
+            host.Streams.OnFile("up", offer => offer.Accept(System.IO.Path.Combine(folder, "at-host.bin")));
+            await host.StartAsync();
+            using IpcClient client = new IpcClientBuilder(name).UseNamedPipes().Build();
+            client.Streams.OnFile("down", offer => offer.Accept(System.IO.Path.Combine(folder, "at-client.bin")));
+            await client.ConnectAsync();
+
+            IpcStreamResult up = await client.Streams.SendFileAsync("up", source);
+            Assert.True(up.IsSuccess, up.ToString());
+            Assert.True(await TaskTestExtensions.EventuallyAsync(() => host.Sessions.Count == 1));
+            IpcStreamResult down = await host.Streams.SendFileAsync(System.Linq.Enumerable.Single(host.Sessions), "down", source);
+            Assert.True(down.IsSuccess, down.ToString());
+
+            Assert.Equal(data, System.IO.File.ReadAllBytes(System.IO.Path.Combine(folder, "at-host.bin")));
+            Assert.Equal(data, System.IO.File.ReadAllBytes(System.IO.Path.Combine(folder, "at-client.bin")));
+        }
+        finally
+        {
+            System.IO.Directory.Delete(folder, recursive: true);
+        }
+    }
 }

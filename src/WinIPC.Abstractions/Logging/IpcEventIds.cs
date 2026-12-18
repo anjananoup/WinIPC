@@ -73,4 +73,16 @@ public static class IpcEventIds
     public const int EventHandlerFailed = 8002;
     /// <summary>A subscriber was disconnected because it couldn't keep up.</summary>
     public const int SlowConsumerDisconnected = 8003;
+    /// <summary>A stream connection joined a session.</summary>
+    public const int StreamChannelOpened = 9000;
+    /// <summary>A stream connection was refused (bad ticket or proof, wrong process).</summary>
+    public const int StreamChannelRejected = 9001;
+    /// <summary>A stream or file was received completely.</summary>
+    public const int StreamReceived = 9002;
+    /// <summary>A stream failed or was cancelled.</summary>
+    public const int StreamFailed = 9003;
+    /// <summary>A stream was refused before any data arrived.</summary>
+    public const int StreamRejected = 9004;
+    /// <summary>A stream handler (decide or completed callback) threw an exception.</summary>
+    public const int StreamHandlerFailed = 9005;
 }

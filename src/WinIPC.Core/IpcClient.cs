@@ -27,6 +27,7 @@ public sealed class IpcClient : IDisposable
         Requests = new IpcClientRequests(this);
         Commands = new IpcClientCommands(this);
         Events = new IpcClientEvents(this, options);
+        Streams = new IpcClientStreams(this);
     }
 
     /// <summary>The endpoint name, for example the pipe name.</summary>
@@ -37,6 +38,9 @@ public sealed class IpcClient : IDisposable
 
     /// <summary>Sends commands to the host, and holds handlers for commands the host sends.</summary>
     public IpcClientCommands Commands { get; }
+
+    /// <summary>Sends files to the host, and holds receivers for files the host sends.</summary>
+    public IpcClientStreams Streams { get; }
 
     /// <summary>Subscribes to the host's topics and publishes events.</summary>
     public IpcClientEvents Events { get; }
@@ -64,7 +68,10 @@ public sealed class IpcClient : IDisposable
             }
 
             IIpcConnection connection = await _transport.ConnectAsync(Endpoint, _options.ConnectTimeout, cancellationToken).ConfigureAwait(false);
-            var session = new IpcSession(connection, _options, Requests, Commands, Events);
+            var session = new IpcSession(connection, _options, Requests, Commands, Events, Streams)
+            {
+                StreamConnector = token => _transport.ConnectAsync(Endpoint, _options.ConnectTimeout, token),
+            };
             try
             {
                 await session.ClientHandshakeAsync(cancellationToken).ConfigureAwait(false);
@@ -95,6 +102,7 @@ public sealed class IpcClient : IDisposable
     {
         Interlocked.Exchange(ref _session, null)?.Abort();
         Events.Stop();
+        Streams.Resume.Clear();
         _connectLock.Dispose();
     }
 

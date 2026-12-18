@@ -46,6 +46,18 @@ public class IpcOptions
     public int MaxQueuedOutgoingFrames { get; set; } = 1024;
 
     /// <summary>
+    /// The chunk size this side offers for streams, in bytes. Default 2 MB; 64 KB to 4 MB. When a stream connection
+    /// joins, the smaller of the two sides' values is used.
+    /// </summary>
+    public int StreamChunkSize { get; set; } = 2 * 1024 * 1024;
+
+    /// <summary>How many chunks of one incoming stream may be in flight (sent but not yet written). Default 4, at most 64.</summary>
+    public int MaxChunksInFlight { get; set; } = 4;
+
+    /// <summary>The most streams one peer may send to this side at the same time. Extra streams get <see cref="IpcStatus.Busy"/>. Default 4.</summary>
+    public int MaxConcurrentIncomingStreams { get; set; } = 4;
+
+    /// <summary>
     /// The most received events waiting for local event handlers. Extra events are dropped and logged. Default 1024.
     /// </summary>
     public int MaxQueuedReceivedEvents { get; set; } = 1024;
@@ -95,11 +107,25 @@ public class IpcOptions
             throw new ArgumentException("KeepAliveMissedLimit must be at least 2.");
         }
 
+        if (StreamChunkSize < MinChunkSize || StreamChunkSize > MaxChunkSize)
+        {
+            throw new ArgumentException("StreamChunkSize must be between 64 KB and 4 MB.");
+        }
+
+        if (MaxChunksInFlight < 1 || MaxChunksInFlight > 64 || MaxConcurrentIncomingStreams < 1)
+        {
+            throw new ArgumentException("MaxChunksInFlight must be between 1 and 64, and MaxConcurrentIncomingStreams at least 1.");
+        }
+
         if (MaxConcurrentRequests < 1 || MaxQueuedCommands < 1 || MaxQueuedOutgoingFrames < 1 || MaxQueuedReceivedEvents < 1)
         {
             throw new ArgumentException("Queue and concurrency limits must be at least 1.");
         }
     }
+
+    internal const int MinChunkSize = 64 * 1024;
+
+    internal const int MaxChunkSize = 4 * 1024 * 1024;
 
     internal static void RequirePositive(TimeSpan value, string name)
     {

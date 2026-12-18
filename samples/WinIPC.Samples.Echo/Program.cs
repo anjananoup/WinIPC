@@ -1,4 +1,6 @@
 using System;
+using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using WinIPC;
@@ -60,6 +62,15 @@ async Task<IpcHost> RunHostAsync(IIpcTransport transport, bool waitForEnter)
         (string text, IpcEventContext ctx) => Console.WriteLine($"[host] chat from {ctx.Sender}: {text}"));
     host.Events.Publish("status", "ready", IpcSerializers.Utf8String);
 
+    // Files: the receiver decides once, before any data arrives; the library does the rest.
+    host.Streams.OnFile("upload", IpcSerializers.Utf8String,
+        offer => offer.Message == "allowed" ? offer.Accept() : offer.Reject("no tag"),
+        file =>
+        {
+            Console.WriteLine($"[host] stored {file.Size} bytes at {file.Path} (sha256 {file.Sha256[..12]}...)");
+            File.Delete(file.Path!);
+        });
+
     await host.StartAsync();
     Console.WriteLine($"[host] listening on '{Endpoint}'.");
     if (waitForEnter)
@@ -100,6 +111,12 @@ async Task RunClientAsync(IIpcTransport transport)
 
     IpcResult published = await client.Events.PublishAsync("chat", "hello everyone", IpcSerializers.Utf8String, requireAck: true);
     Console.WriteLine($"[client] chat published: {published.Status}");
+
+    string upload = Path.Combine(Path.GetTempPath(), "winipc-sample-upload.txt");
+    File.WriteAllText(upload, string.Concat(Enumerable.Repeat("WinIPC streams the file in chunks.\n", 50_000)));
+    IpcStreamResult sent = await client.Streams.SendFileAsync("upload", upload, "allowed", IpcSerializers.Utf8String);
+    Console.WriteLine($"[client] file sent: {sent}");
+    File.Delete(upload);
 
     await client.DisconnectAsync();
 }

@@ -387,6 +387,32 @@ completed: file =>   // ReceivedFile { Path, Size, Sha256, Sender, Duration }
 - Progress events and a completion callback on both sides.
 - Planned for v2: sending several files or a folder as one batch.
 
+### 8.5 As implemented (Phase 5)
+- **Stream connection.** One per session, opened lazily by the client when either side first sends a stream; the host asks for one with an unsolicited `StreamTicket` frame. Steps:
+  1. The host issues a one-time, 32-byte ticket over the authenticated primary connection. It expires after twice the handshake timeout and is replaced if the session asks again.
+  2. The client connects to the same endpoint and sends `StreamJoin {ticket, HMAC(sessionKey, "stream join" ‖ ticket), chunkSize}`.
+  3. The host checks the ticket and the proof. It also checks that the connection comes from the session's own process (same PID and start time).
+  4. The host answers `StreamJoined {chunkSize, HMAC(sessionKey, "stream joined" ‖ ticket)}`, so the client knows the real host answered. The client also checks the host's PID.
+  5. With integrity on, the connection gets its own direction keys from `HMAC(sessionKey, "stream key" ‖ ticket)` and its own sequence numbers.
+  The session key is now derived in every handshake, including `MessageIntegrity.None`.
+- **Chunks.** `StreamChunkSize` defaults to 2 MB and ranges from 64 KB to 4 MB; the smaller side wins at join time.
+  - Chunks come from a library pool sized for a whole chunk frame. The sender reads from disk straight into the frame buffer and signs it in place, so a chunk is never copied. The receiver reads chunk payloads into pooled buffers too.
+  - Flow control: the receiver announces a window (`MaxChunksInFlight`, default 4) in `StreamAccept`, and acks each chunk after writing it. Exceeding the window, sending chunks out of order, or sending a short chunk that isn't the last one is a protocol violation.
+- **Integrity.** The total size and SHA-256 travel in `StreamEnd` and are computed while sending, so the file is read only once. The receiver checks them before renaming `<name>.<transferId>.partial` into place.
+- **Receiver API.** `OnFile(action, [serializer], decide, completed, configure)`.
+  - The decide callback returns `Accept()`, `Accept(path)`, `AcceptToStream(stream)` or `Reject(reason)`.
+  - `IpcFileReceiveOptions` covers `DefaultFolder`, `MaxFileSize` (1 GB), `Overwrite` (AutoRename by default), `AllowUnknownSize` and `ResumeWindow` (10 min).
+  - Size and free-disk checks run before accepting.
+  - Per-action permissions (`RequirePermission`) apply to stream actions too.
+  - `MaxConcurrentIncomingStreams` (default 4) limits streams per peer.
+- **Sender API.** `client.Streams.SendFileAsync/SendAsync` and `host.Streams.SendFileAsync/SendAsync(session, …)`, with progress, an accept timeout and `ResumeTransferId`. Results are returned as `IpcStreamResult`, not thrown; `Disconnected` means the transfer can be resumed.
+- **Resume.** When the stream connection drops, the receiver keeps the partial file for `ResumeWindow`.
+  - A later attempt with the same transfer ID resumes only if all of these match: action, original file name, size, chunk size, and sending app (user SID, package family name and image path).
+  - The receiver keeps whole chunks only and re-hashes them. The decide callback does not run again.
+  - Anything else starts over. An explicit cancel deletes the partial file.
+- **Not in v1.** Several stream connections per peer, receiver-side progress, and batches of files.
+- Log event IDs 9000–9005. Error codes 10–15.
+
 ---
 
 ## 9. Other features
@@ -493,7 +519,6 @@ Planned for later phases (shape may change):
 ```csharp
     .Security(SecurityPreset.PackagedApps("Contoso.Client_8wekyb3d8bbwe"))   // Phase 2-3
     .Audit(myAuditSink)                                                      // Phase 3
-host.Streams.OnFile("doc.upload", decide: ctx => ctx.Accept(), completed: f => { });             // Phase 5
 ```
 
 ---
