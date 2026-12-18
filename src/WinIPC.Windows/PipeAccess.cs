@@ -88,7 +88,7 @@ public sealed class PipeAccess
     /// </summary>
     /// <remarks>
     /// <para><b>Risks:</b> processes started in another logon session can't connect, even for the same user: a scheduled
-    /// task, a <c>runas</c> process, or an elevated process with a split token on some setups. Test those cases before you choose it.</para>
+    /// task, a service, or a <c>runas</c> process. Test how your clients start before you choose it.</para>
     /// <para><b>Use it when</b> host and clients always start in the same interactive sign-in.</para>
     /// </remarks>
     public static PipeAccess CurrentSession() => new(Mode.CurrentSession, Array.Empty<string>(), null, Array.Empty<string>(), null);

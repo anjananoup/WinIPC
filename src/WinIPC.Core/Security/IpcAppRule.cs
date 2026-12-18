@@ -18,8 +18,8 @@ namespace WinIPC;
 /// <remarks>
 /// <para>How strongly each way of identifying an app holds, from strongest:</para>
 /// <list type="bullet">
-/// <item><see cref="Package"/>: the package identity comes from the process token and the publisher ID pins the
-/// signing certificate. Strong.</item>
+/// <item><see cref="Package"/>: the package identity comes from the process token, and the publisher ID is a hash of
+/// the signing certificate's subject, which Windows checks when it installs the package. Strong.</item>
 /// <item><see cref="Publisher"/> or <see cref="SignedBy"/>: a trusted Authenticode signature from your certificate.
 /// Strong, but every program you sign with it matches, including old versions with known bugs.</item>
 /// <item><see cref="WithSha256"/>: exactly one build of the executable. Strong, but every update needs a new rule.</item>

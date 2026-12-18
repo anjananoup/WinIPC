@@ -81,7 +81,7 @@ Whatever you choose, require a permission for every action that reads private da
 | Option | Behaviour | Risks | Use when |
 |---|---|---|---|
 | none (default) | Host: every process the pipe admits, with every permission. Client: any process serving the name | Host: pipe access is the only barrier. Client: a name squatter gets the client's requests | Prototypes; or pipe access already limits clients to fully trusted ones |
-| `Package(pattern)` | Package family from the process token; publisher ID pins the certificate | A wildcard that drops the publisher ID matches anyone's package | **Recommended** for MSIX apps |
+| `Package(pattern)` | Package family from the process token; the publisher ID is a hash of the signer's certificate subject, checked by Windows at install | A wildcard that drops the publisher ID matches anyone's package | **Recommended** for MSIX apps |
 | `Publisher(thumbprint)` / `SignedBy` | Trusted Authenticode signature from your certificate | Every program signed with it matches, old versions included | **Recommended** for signed apps |
 | `WithSha256(hash)` | One exact build | Each update needs a new rule | Unsigned apps that rarely change |
 | `Executable(path)` alone | OS-reported image path | As weak as the folder's permissions; user-writable folders prove nothing | Only under admin-only folders, or combined with a signature or hash |
