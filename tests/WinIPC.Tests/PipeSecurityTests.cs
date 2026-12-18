@@ -149,7 +149,7 @@ public class PipeSecurityTests
         using IpcHost host = await StartHostAsync(name, PipeAccess.Sddl(template.Replace("{self}", SelfSid())));
         int error = LowIntegrityProbe.TryOpen(name);
         Assert.True(error == 0, $"DIAG error {error} for {template}");
-        Assert.True(false, "DIAGOK " + template);
+        Assert.Fail("DIAGOK " + template);
     }
 
     [WindowsFact]
