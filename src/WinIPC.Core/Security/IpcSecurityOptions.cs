@@ -24,8 +24,11 @@ public sealed class IpcSecurityOptions
     /// <summary>How the peers prove themselves during the handshake. Default <see cref="IpcHandshake.OsIdentity"/>. Must match on both sides.</summary>
     public IpcHandshake Handshake { get; set; } = IpcHandshake.OsIdentity;
 
-    /// <summary>Checks on every frame after the handshake. Default <see cref="IpcMessageIntegrity.Hmac"/>. Must match on both sides.</summary>
-    public IpcMessageIntegrity MessageIntegrity { get; set; } = IpcMessageIntegrity.Hmac;
+    /// <summary>
+    /// Checks on every frame after the handshake. Default <see cref="IpcMessageIntegrity.Auto"/>: AES-GCM when both sides
+    /// support it, otherwise HMAC-SHA256. See <see cref="IpcMessageIntegrity"/> for which settings connect to which.
+    /// </summary>
+    public IpcMessageIntegrity MessageIntegrity { get; set; } = IpcMessageIntegrity.Auto;
 
     /// <summary>
     /// Close the session when frames keep arriving after the peer's process exited, which means another process holds its
@@ -89,9 +92,14 @@ public sealed class IpcSecurityOptions
             throw new ArgumentException("Security.Handshake must not be null.");
         }
 
-        if (MessageIntegrity is not (IpcMessageIntegrity.None or IpcMessageIntegrity.Hmac))
+        if (MessageIntegrity is not (IpcMessageIntegrity.None or IpcMessageIntegrity.Hmac or IpcMessageIntegrity.AesGcm or IpcMessageIntegrity.Auto))
         {
             throw new ArgumentException("Security.MessageIntegrity is not a known value.");
+        }
+
+        if (MessageIntegrity == IpcMessageIntegrity.AesGcm && !Protocol.FrameMac.AesGcmSupported)
+        {
+            throw new PlatformNotSupportedException("Security.MessageIntegrity AesGcm needs the .NET 8 build of WinIPC and a CPU with AES instructions. Use Auto to fall back to Hmac.");
         }
 
         if (PeerExitGracePeriod < TimeSpan.Zero || PeerExitGracePeriod > TimeSpan.FromMinutes(1))

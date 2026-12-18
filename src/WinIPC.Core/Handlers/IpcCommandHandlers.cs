@@ -57,7 +57,7 @@ public class IpcCommandHandlers
 
 internal abstract class CommandHandlerEntry
 {
-    public abstract Task InvokeAsync(byte[] payload, IpcCommandContext context, CancellationToken cancellationToken);
+    public abstract Task InvokeAsync(ReadOnlyMemory<byte> payload, IpcCommandContext context, CancellationToken cancellationToken);
 }
 
 internal sealed class CommandHandlerEntry<T> : CommandHandlerEntry
@@ -71,9 +71,9 @@ internal sealed class CommandHandlerEntry<T> : CommandHandlerEntry
         _handler = handler;
     }
 
-    public override Task InvokeAsync(byte[] payload, IpcCommandContext context, CancellationToken cancellationToken)
+    public override Task InvokeAsync(ReadOnlyMemory<byte> payload, IpcCommandContext context, CancellationToken cancellationToken)
     {
-        T message = _serializer.Deserialize(payload);
+        T message = _serializer.Deserialize(payload.Span);
         return _handler(message, context, cancellationToken);
     }
 }

@@ -35,7 +35,7 @@ v1 ships only what is needed for secure, AOT-safe IPC between Windows apps. Ever
 | Security settings, presets and baseline protections (§4) | Secure handle passing |
 | `PeerIdentity`, allowed-app rules, client checks of the host (§5.1–5.2) | Broker mode (broadcast without a dedicated host) |
 | Handshake modes `OsIdentity`, `ParentChild`, `PreSharedKey`, `Custom` | Handshake mode `PinnedHostKey` |
-| Per-frame HMAC, sequence numbers, process liveness check, sender stamping (§5.3) | `HmacAndEncrypt` (AES-GCM) |
+| Per-frame tags (AES-GCM or HMAC), sequence numbers, process liveness check, sender stamping (§5.3) | Payload encryption (AES-GCM) |
 | Permissions per action, topic and stream | Client process hardening helper |
 | Logging (`IIpcLogger`), audit sink, lifecycle events, rate limits, configuration validation | Source generator for typed handlers and clients |
 | Serializer adapters: System.Text.Json source-gen and Protobuf | MessagePack adapter, metrics and tracing hooks, batch file transfer |
@@ -100,7 +100,7 @@ Hosts and clients each pass their own security settings. The library provides th
 .Security(s => s
     .PipeAccess(PipeAccess.NamedPipeDefault)    // default
     .PeerValidation(PeerValidation.None)         // default: anyone the pipe ACL admits
-    .MessageIntegrity(MessageIntegrity.Hmac)     // default: on
+    .MessageIntegrity(MessageIntegrity.Auto)     // default: AES-GCM tags, or HMAC where AES-GCM isn't available
     .Handshake(HandshakeMode.OsIdentity))        // default
 ```
 
@@ -108,7 +108,7 @@ Hosts and clients each pass their own security settings. The library provides th
 |---|---|---|
 | **PipeAccess**: who may open the pipe (enforced by Windows) | `NamedPipeDefault` (OS default permissions), `CurrentUser()`, `CurrentSession()` (logon SID), `Users(sids…)` (service hosts), `Sddl("…")`; modifiers `.AllowPackages(pfns…)` and `.MinimumIntegrity(level)` | `NamedPipeDefault` |
 | **PeerValidation**: which apps are accepted after connecting | `None`, `AllowedApps(rules…)` (§5.2), `Custom(IPeerValidator)` | `None` |
-| **MessageIntegrity**: checks on every frame | `None`, `Hmac` (HMAC-SHA256 plus sequence numbers), `HmacAndEncrypt` (AES-GCM, net8.0 only) | `Hmac` |
+| **MessageIntegrity**: checks on every frame | `None`, `Hmac` (HMAC-SHA256 plus sequence numbers), `AesGcm` (AES-GCM tags, net8.0 only), `Auto` (AES-GCM if both sides support it, else HMAC); payload encryption is v2 | `Auto` |
 | **Handshake**: how the peer proves itself | `OsIdentity`, `ParentChild`, `PinnedHostKey`, `PreSharedKey`, `Custom(IHandshakeAuthenticator)` | `OsIdentity` |
 
 Presets combine these for common situations:
@@ -227,7 +227,7 @@ Trust is tied to the **connection and a session key**, never to a PID.
 Every mode uses nonces from both sides, a deadline, the agreement step from §4.4, and binds the transcript to the session key.
 
 **As implemented (Phase 3b).**
-- `options.Security.Handshake`: `IpcHandshake.OsIdentity` (default), `PreSharedKey(key)`, `ParentChild()`, `Custom(IIpcHandshakeAuthenticator)`. `options.Security.MessageIntegrity`: `Hmac` (default) or `None`. Hello carries both. If either differs from the host's, the host answers with a settings-mismatch status and the client gets `IpcSecurityMismatchException`. There is no fallback.
+- `options.Security.Handshake`: `IpcHandshake.OsIdentity` (default), `PreSharedKey(key)`, `ParentChild()`, `Custom(IIpcHandshakeAuthenticator)`. `options.Security.MessageIntegrity`: `Auto` (default), `AesGcm`, `Hmac` or `None`. Hello carries both. If the mode differs from the host's, or the integrity settings can't agree (PROTOCOL.md §4 has the table), the host answers with a settings-mismatch status and the client gets `IpcSecurityMismatchException`. `Auto` only chooses between AES-GCM and HMAC, never `None`.
 - The host proves itself first (keyed modes), so a fake host learns nothing about the client's key. Proofs are compared in constant time.
 - Parent-child: `host.PrepareChild()` creates a 32-byte secret and writes it into an inheritable anonymous pipe. `launch.ApplyTo(psi)` puts the handle number into the child's environment, and `launch.ChildStarted(pid)` binds the secret to that process ID. The child calls `UseParentSecret()`, which reads the secret and clears the variable. A secret works once, only for the bound PID, and expires after `ChildConnectTimeout` (60 s). A failed attempt doesn't burn it.
 - Liveness: on every inbound frame, a non-blocking wait on the peer's process handle (kept since the handshake). Frames arriving more than `PeerExitGracePeriod` (2 s) after the peer exited close the session with `PeerProcessExited`. Frames still in the pipe buffer from a normal exit are accepted. This can be turned off with `CheckPeerLiveness`.

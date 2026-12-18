@@ -91,6 +91,16 @@ public class FuzzTests
         }
     }
 
+    // One host per integrity setting: none, HMAC and (where available) AES-GCM.
+    private static readonly string[] Endpoints = FrameMac.AesGcmSupported ? new[] { "fuzz", "fuzz-hmac", "fuzz-gcm" } : new[] { "fuzz", "fuzz-hmac" };
+
+    private static IpcMessageIntegrity IntegrityFor(string endpoint) => endpoint switch
+    {
+        "fuzz-hmac" => IpcMessageIntegrity.Hmac,
+        "fuzz-gcm" => IpcMessageIntegrity.AesGcm,
+        _ => IpcMessageIntegrity.None,
+    };
+
     [Fact]
     public async Task Live_sessions_survive_corrupted_traffic_and_report_only_expected_errors()
     {
@@ -118,11 +128,22 @@ public class FuzzTests
             .Configure(o =>
             {
                 o.HandshakeTimeout = TimeSpan.FromSeconds(2);
+                o.Security.MessageIntegrity = IpcMessageIntegrity.Hmac;
+                o.StreamChunkSize = IpcOptions.MinChunkSize;
+            })
+            .Build();
+        using IpcHost? gcmHost = !FrameMac.AesGcmSupported ? null : new IpcHostBuilder("fuzz-gcm")
+            .UseTransport(transport)
+            .UseLogger(log)
+            .Configure(o =>
+            {
+                o.HandshakeTimeout = TimeSpan.FromSeconds(2);
+                o.Security.MessageIntegrity = IpcMessageIntegrity.AesGcm;
                 o.StreamChunkSize = IpcOptions.MinChunkSize;
             })
             .Build();
 
-        foreach (IpcHost h in new[] { host, hmacHost })
+        foreach (IpcHost h in gcmHost is null ? new[] { host, hmacHost } : new[] { host, hmacHost, gcmHost })
         {
             h.Requests.Handle("echo", IpcSerializers.Bytes, IpcSerializers.Bytes, (byte[] b, IpcRequestContext _) => b);
             h.Commands.Handle("note", IpcSerializers.Bytes, (byte[] _, IpcCommandContext _) => { });
@@ -143,18 +164,18 @@ public class FuzzTests
             var random = new Random(20261218);
             for (int i = 0; i < Sessions; i++)
             {
-                bool hmac = i % 2 == 1;
+                string endpoint = Endpoints[i % Endpoints.Length];
                 var plan = new CorruptionPlan(random.Next(), corruptClient: i % 4 < 2, startAfterBytes: random.Next(0, 3000), rate: 0.02 + (random.NextDouble() * 0.2));
                 transport.Next = plan;
-                await RunCorruptedSessionAsync(hmac ? "fuzz-hmac" : "fuzz", transport, log, plan, unexpected);
+                await RunCorruptedSessionAsync(endpoint, transport, log, plan, unexpected);
             }
 
             // Both hosts still serve a clean client.
             transport.Next = null;
-            foreach (string endpoint in new[] { "fuzz", "fuzz-hmac" })
+            foreach (string endpoint in Endpoints)
             {
                 using IpcClient clean = new IpcClientBuilder(endpoint).UseTransport(transport)
-                    .Configure(o => o.Security.MessageIntegrity = endpoint == "fuzz" ? IpcMessageIntegrity.None : IpcMessageIntegrity.Hmac)
+                    .Configure(o => o.Security.MessageIntegrity = IntegrityFor(endpoint))
                     .Build();
                 await clean.ConnectAsync();
                 IpcResult<byte[]> ok = await clean.Requests.SendAsync("echo", new byte[] { 42 }, IpcSerializers.Bytes, IpcSerializers.Bytes);
@@ -190,7 +211,7 @@ public class FuzzTests
                 o.ConnectTimeout = TimeSpan.FromSeconds(2);
                 o.HandshakeTimeout = TimeSpan.FromSeconds(2);
                 o.DefaultRequestTimeout = TimeSpan.FromSeconds(1);
-                o.Security.MessageIntegrity = endpoint == "fuzz" ? IpcMessageIntegrity.None : IpcMessageIntegrity.Hmac;
+                o.Security.MessageIntegrity = IntegrityFor(endpoint);
                 o.StreamChunkSize = IpcOptions.MinChunkSize;
             })
             .Build();
@@ -354,7 +375,7 @@ internal static class CodecTargets
 
     private static byte[][] FrameSeeds(byte[]? key)
     {
-        using FrameMac? mac = key is null ? null : new FrameMac(key, key);
+        using FrameMac? mac = key is null ? null : new HmacFrameMac(key, key);
         byte[] action = FrameCodec.EncodeAction("orders.get");
         return new[]
         {
@@ -367,7 +388,7 @@ internal static class CodecTargets
 
     private static void ReadAllFrames(byte[] input, byte[]? key)
     {
-        using FrameMac? mac = key is null ? null : new FrameMac(key, key);
+        using FrameMac? mac = key is null ? null : new HmacFrameMac(key, key);
         using var stream = new MemoryStream(input);
         byte[] header = new byte[FrameCodec.HeaderSize];
         while (FrameCodec.ReadAsync(stream, header, 4096, CancellationToken.None, mac).GetAwaiter().GetResult() is not null)
@@ -381,7 +402,7 @@ internal static class CodecTargets
         byte[] header = new byte[FrameCodec.HeaderSize];
         while (true)
         {
-            Frame? frame = FrameCodec.ReadPooledAsync(stream, header, 4096, _ => true, n => new byte[n + 64], null, CancellationToken.None).GetAwaiter().GetResult();
+            Frame? frame = FrameCodec.ReadPooledAsync(stream, header, 4096, (_, _) => true, n => new byte[n + 64], null, CancellationToken.None).GetAwaiter().GetResult();
             if (frame is null)
             {
                 return;

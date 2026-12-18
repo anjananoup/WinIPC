@@ -29,7 +29,7 @@ offset size field
 28     4    payloadLength  i32, 0..limit
 32     n    action         actionLength bytes of UTF-8
 32+n   m    payload        payloadLength bytes
-32+n+m 16   tag            only when the session uses HMAC integrity (§5)
+32+n+m 16   tag            only when the session uses integrity (§5)
 ```
 
 The receiver checks the header before it allocates anything and closes the connection with a protocol violation on any of the following:
@@ -45,7 +45,7 @@ The receiver checks the header before it allocates anything and closes the conne
 
 **Flags.** `AckRequired = 0x0001` asks for an acknowledgement (Command, Publish). `Final = 0x0002` is defined. `0x0004` (compression) and `0x0008` (encryption) are reserved; they count as unknown bits and are rejected today.
 
-**Sequence.** Each direction of each connection counts from 1, without gaps, handshake frames included. An out-of-order, repeated or skipped number closes the connection. With HMAC (§5), this stops replay, reordering and deletion.
+**Sequence.** Each direction of each connection counts from 1, without gaps, handshake frames included. An out-of-order, repeated or skipped number closes the connection. With integrity on (§5), this stops replay, reordering and deletion.
 
 **Correlation id.** Pairs a reply with its request. The side that starts an exchange picks a positive id that is unique among its open exchanges. Replies carry the same id. Kinds that need an id reject 0 or negative values.
 
@@ -99,8 +99,18 @@ HelloDone  H→C  [status:1][secretLen:u16][hostSecret][textLen:u16][reason]
 
 - `status`: 0 rejected, 1 accepted, 2 rejected because the security settings don't match. A rejected HelloAck ends the handshake, and its text is the reason.
 - `maxMessageSize` is the largest payload the announcing side accepts; it must be at least 1024. A sender never sends a message larger than its peer announced, and refuses it locally instead.
-- `features` is 0 in version 1. Receivers ignore unknown bits, which are reserved for additions that don't break compatibility.
-- `mode` is `IpcHandshakeMode`: 1 OS identity, 2 parent-child, 3 pre-shared key, 4 custom. `integrity` is 0 none or 1 HMAC. Both must match the host's settings, or the host answers status 2.
+- `features` is a bit set. Bit 0 (`0x1`, AES-GCM) means the sender can use AES-GCM frame tags and, in Hello, that the client accepts them. Receivers ignore unknown bits, which are reserved for additions that don't break compatibility.
+- `mode` is `IpcHandshakeMode`: 1 OS identity, 2 parent-child, 3 pre-shared key, 4 custom. It must match the host's, or the host answers status 2.
+- `integrity` is 0 none, 1 HMAC-SHA256 or 2 AES-GCM. In Hello it is what the client offers; in an accepted HelloAck it is what both sides use from now on. A client set to `Auto` offers 1 with feature bit 0. The host picks:
+
+  | Host setting | Client offers 0 | Client offers 1 | Client offers 1 + AES-GCM bit | Client offers 2 |
+  |---|---|---|---|---|
+  | None | 0 | status 2 | status 2 | status 2 |
+  | Hmac | status 2 | 1 | 1 | status 2 |
+  | AesGcm | status 2 | status 2 | 2 | 2 |
+  | Auto | status 2 | 1 | 2 if the host supports it, else 1 | 2 if the host supports it, else status 2 |
+
+  The client checks the answer against its own setting (`Auto` accepts 1 or 2, the others only themselves) and fails with a settings mismatch otherwise. Integrity 0 is never chosen unless both sides set it. Hosts from before this table required an exact match and ignore `features`, so an `Auto` client still connects to them over HMAC.
 - Text fields are at most 256 bytes, and auth blobs at most 4096 bytes. A payload with trailing bytes is rejected.
 - The nonces are 32 random bytes each. On acceptance, `hostSecret` is 32 random bytes.
 
@@ -124,9 +134,23 @@ hostToClient = HMAC(sessionKey, "WinIPC/1 host to client")
 
 `modeSecret` is `K` in modes 2 and 3, the authenticator's session secret in mode 4, and empty in mode 1. Because `K` goes into the key, a party without it can't derive the session key even if it read every handshake byte. In mode 1 the key is only as secret as the pipe (see SECURITY.md §4).
 
-## 5. Integrity (HMAC)
+## 5. Integrity
 
-With `integrity = 1`, every frame after HelloDone carries a 16-byte tag. The tag is HMAC-SHA256 under the sender's direction key, computed over the frame as sent (header, action, payload) and truncated to 16 bytes. The receiver checks the tag, in constant time, before it interprets anything. A wrong tag closes the session.
+With `integrity` 1 or 2, every frame after HelloDone carries a 16-byte tag under the sender's direction key. The receiver checks the tag, in constant time, before it interprets anything. A wrong tag closes the session.
+
+**HMAC-SHA256 (`integrity = 1`).** The tag is HMAC-SHA256 over the frame as sent (header, action, payload), truncated to 16 bytes.
+
+**AES-GCM (`integrity = 2`).** The tag is the 16-byte tag of AES-256-GCM, used as a MAC:
+
+```
+gcmKey     = HMAC(directionKey, "WinIPC/1 aes-gcm frame key")
+nonce      = 00 00 00 00 ‖ sequence (the header's 8 bytes, little-endian)
+head       = header ‖ action ‖ first payload byte (if the payload isn't empty)
+rest       = the remaining payload bytes
+tag        = AES-256-GCM-Encrypt(gcmKey, nonce, plaintext = head, associatedData = rest).tag
+```
+
+The ciphertext is thrown away; only the tag is sent. GCM's tag covers both the plaintext and the associated data, so it authenticates the whole frame. A sender never reuses a nonce under a key: keys are new for every session and stream connection, and the sequence number only grows. Splitting off the first payload byte lets a sender tag a payload that is a one-byte status followed by a body without copying the body.
 
 There are separate keys per direction, so a frame can't be reflected back to its sender. The sequence number lies inside the MACed header, so frames can't be replayed, reordered or dropped. Payloads are not encrypted; see SECURITY.md.
 

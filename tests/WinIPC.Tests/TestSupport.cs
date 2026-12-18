@@ -189,7 +189,7 @@ internal static class RawHandshake
         byte[] transcript = WinIPC.Protocol.HandshakeCrypto.Hash(hello, ackFrame.Payload);
         byte[] key = WinIPC.Protocol.HandshakeCrypto.SessionKey(secret, transcript, null);
         (byte[] c2h, byte[] h2c) = WinIPC.Protocol.HandshakeCrypto.DirectionKeys(key);
-        return (new WinIPC.Protocol.FrameMac(c2h, h2c), seq);
+        return (WinIPC.Protocol.FrameMac.Create(ack.Integrity, c2h, h2c), seq);
     }
 
     private static async Task WriteAsync(System.IO.Stream stream, WinIPC.Protocol.FrameKind kind, long seq, byte[] payload)

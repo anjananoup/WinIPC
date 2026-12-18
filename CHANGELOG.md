@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.0-rc.2
+
+**Faster large messages.** Echoing 1 MB over named pipes takes about 2 ms instead of 5 ms with the default settings (see docs/BENCHMARKS.md and docs/COMPARISON.md).
+
+- New `IpcMessageIntegrity.AesGcm`: AES-256-GCM frame tags, about 15× faster to compute than HMAC-SHA256 on CPUs with AES instructions (.NET 8 build only).
+- New default `IpcMessageIntegrity.Auto`: AES-GCM when both sides support it, HMAC-SHA256 otherwise (for example with the .NET Framework build). An `Auto` client still connects to rc.1 hosts, over HMAC. The handshake's `features` field now announces AES-GCM support; see docs/PROTOCOL.md §4–5.
+- Large frames are written straight from the payload instead of being copied into a frame buffer, and small frames are coalesced into a pooled buffer. Success responses no longer copy the body to add the status byte.
+- Request, response and command payloads of 16 KB or more are received into pooled buffers. A 1 MB request now allocates only the two arrays the byte serializer hands out (one per side), down from seven.
+- With HMAC, the tag is computed slice by slice while the frame is being written and read, so the two sides hash in parallel.
+- `WinIPC.Benchmarks` takes `--gcm` and `--hmac`; the default is `Auto`.
+
 ## 1.0.0-rc.1
 
 First release candidate. Everything in the v1 scope of [docs/DESIGN.md](docs/DESIGN.md) is in place.

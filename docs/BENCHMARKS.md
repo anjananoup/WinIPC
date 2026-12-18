@@ -8,13 +8,47 @@ dotnet run -c Release --project benchmarks/WinIPC.Benchmarks -- all --pipes     
 dotnet run -c Release --project benchmarks/WinIPC.Benchmarks -- transfer --size 10GB --chunk 2MB
 ```
 
-Options: `latency`, `throughput`, `events`, `transfer` or `all`; `--no-hmac` turns off per-frame integrity (on by default, as in the library).
+Options: `latency`, `throughput`, `events`, `transfer`, `crypto` or `all`. Integrity: `Auto` by default, as in the library (AES-GCM where both sides support it); `--hmac` forces HMAC-SHA256, `--gcm` forces AES-GCM, `--no-hmac` turns it off. `crypto` measures one frame tag per algorithm and size.
 
-Host and client run in one process. Every number includes the full stack: framing, HMAC, sequence checks, dispatch and serialization of byte arrays. **Treat the numbers as indicative.** They come from shared 4-CPU machines; compare runs on the same machine only. CI runs the named-pipe benchmark on every Windows build, and its log has the latest figures.
+Host and client run in one process. Every number includes the full stack: framing, frame tags, sequence checks, dispatch and serialization of byte arrays. **Treat the numbers as indicative.** They come from shared 4-CPU machines whose speed varies a lot from run to run (the raw-pipe reference below ranged from 0.6 to 1.7 ms per 1 MB echo); compare numbers from the same run only. CI runs the named-pipe benchmark on every Windows build, and its log has the latest figures.
 
-## Named pipes on Windows
+## Named pipes on Windows (1.0.0-rc.2)
 
-GitHub Actions `windows-latest`, 4 CPUs, Windows 10.0.26100, .NET 8, HMAC on. "Before" is the same benchmark before the Phase 7 pipe fixes (no flush per frame, read-ahead buffer, write coalescing; see SECURITY.md finding 2).
+GitHub Actions `windows-latest`, 4 CPUs, Windows 10.0.26100, .NET 8. Both columns come from the same CI run.
+
+| Benchmark | Default (AES-GCM tags) | HMAC-SHA256 |
+|---|---|---|
+| Request latency, 16 B, p50 / p99 | 28 / 58 µs | 25 / 46 µs |
+| Request latency, 1 KB, p50 / p99 | 28 / 52 µs | 30 / 54 µs |
+| Request latency, 64 KB, p50 | 151 µs | 228 µs |
+| Request latency, 1 MB, p50 | 1.08 ms | 1.76 ms |
+| Requests, 8 / 64 in flight | 137,500 / 399,400 per s | |
+| Commands without ack, 256 in flight | 719,700/s | |
+| Commands without ack, one awaited at a time | 74,000/s (13.5 µs each) | |
+| Events to 1 / 10 / 100 subscribers | 635,000 / 135,600 / 8,500 per s (up to 1.36 M deliveries/s) | |
+| File transfer, 1 GB, 2 MB chunks | 538 MB/s, SHA-256 verified | |
+
+**Cost of one frame tag** on the same machine (`crypto` mode):
+
+| Frame | HMAC-SHA256 | AES-GCM |
+|---|---|---|
+| 64 B | 0.16 µs | 0.17 µs |
+| 4 KB | 1.99 µs (2.1 GB/s) | 0.56 µs (7.3 GB/s) |
+| 1 MB | 480 µs (2.2 GB/s) | 105 µs (10 GB/s) |
+
+With four threads tagging at once (separate keys), the per-frame costs stay about the same for both algorithms.
+
+**What changed in rc.2.** A 1 MB echo used to allocate seven 1 MB arrays, hash 4 MB with HMAC and copy the payload several times. Now:
+
+- Large frames are written straight from the payload. Small frames are coalesced into one pooled buffer, and a success response no longer copies its body to add the status byte.
+- Payloads of 16 KB or more are received into pooled buffers. Only the two arrays that the byte serializer hands to user code are allocated.
+- AES-GCM tags (`IpcMessageIntegrity.Auto`, the new default) cost about a fifth of HMAC on large frames. With HMAC, the tag is computed slice by slice while the frame is still being written and read.
+
+In the comparison harness, measured against a raw `NamedPipeStream` echo in the same run, a 1 MB request took 3.5–4× the raw pipe's time in rc.1. In rc.2 it takes about 2.1× with the default AES-GCM tags, about 3× with HMAC, and about 1.25× with integrity off.
+
+## Named pipes on Windows (1.0.0-rc.1, before the large-message work)
+
+Same runner type, HMAC on. "Before" is the same benchmark before the Phase 7 pipe fixes (no flush per frame, read-ahead buffer, write coalescing; see SECURITY.md finding 2).
 
 | Benchmark | Before | After |
 |---|---|---|
@@ -33,7 +67,7 @@ GitHub Actions `windows-latest`, 4 CPUs, Windows 10.0.26100, .NET 8, HMAC on. "B
 
 ## In-memory transport (the library without a kernel)
 
-Linux VM, 4 CPUs, .NET 8 Native AOT build, HMAC on.
+Linux VM, 4 CPUs, .NET 8 Native AOT build, HMAC on (measured with rc.1).
 
 | Benchmark | Result |
 |---|---|
@@ -46,7 +80,8 @@ Linux VM, 4 CPUs, .NET 8 Native AOT build, HMAC on.
 
 ## What the numbers mean for your design
 
-- **Use streams for bulk data.** A 1 MB request takes 4–8 ms, because a round trip allocates and copies the payload several times on the large object heap. A stream reuses pooled chunk buffers and runs at about 350 MB/s, mostly limited by SHA-256 and the disk. Keep requests and commands under about 64 KB.
-- **Keep several sends in flight for throughput.** A send completes once its frame is written, so a loop that awaits one send at a time gets about 30k/s on .NET 8 (slower on .NET Framework, whose pipe async I/O costs more). Starting several sends and awaiting them together lets the session write them in one go.
-- **Fan-out costs one HMAC per subscriber,** because each session has its own key. With 100 subscribers, expect about 5k events/s on 4 cores (0.5 M deliveries/s). Raise `IpcTopicOptions.MaxQueuedEvents` for bursty topics.
+- **Requests of a few MB are fine; use streams for bulk data.** A 1 MB request takes about 1–2 ms on these machines. A stream adds flow control, resume and an end-to-end SHA-256, runs at 400–550 MB/s, and never holds a whole file in memory.
+- **Keep several sends in flight for throughput.** A send completes once its frame is written, so a loop that awaits one send at a time gets about 50–75k/s on .NET 8 (slower on .NET Framework, whose pipe async I/O costs more). Starting several sends and awaiting them together lets the session write them in one go.
+- **Fan-out costs one frame tag per subscriber,** because each session has its own key. With 100 subscribers, expect 5–8k events/s on 4 cores (0.5–0.85 M deliveries/s). Raise `IpcTopicOptions.MaxQueuedEvents` for bursty topics.
+- **Keep `MessageIntegrity` on `Auto`.** It picks AES-GCM where both sides can use it and HMAC otherwise (the .NET Framework build), and costs almost nothing on small messages either way.
 - **Chunk size barely matters above 64 KB.** 2 MB, the default, keeps the frame count and working set low.

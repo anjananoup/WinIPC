@@ -37,9 +37,15 @@ internal static class ResultCodec
         return buffer;
     }
 
-    public static DecodedResult Decode(byte[] payload)
+    /// <summary>The status byte of a success result, sent in front of the body without copying it.</summary>
+    public static readonly byte[] SuccessPrefix = { (byte)IpcStatus.Success };
+
+    public static DecodedResult Decode(byte[] payload) => Decode(payload, payload.Length);
+
+    /// <summary>Decodes the first <paramref name="length"/> bytes of <paramref name="payload"/> (a pooled buffer may be longer).</summary>
+    public static DecodedResult Decode(byte[] payload, int length)
     {
-        if (payload.Length < 1)
+        if (length < 1)
         {
             throw new IpcProtocolViolationException("Result payload is empty.");
         }
@@ -52,10 +58,10 @@ internal static class ResultCodec
 
         if (status == IpcStatus.Success)
         {
-            return new DecodedResult(status, IpcErrorCodes.None, string.Empty, new ArraySegment<byte>(payload, 1, payload.Length - 1));
+            return new DecodedResult(status, IpcErrorCodes.None, string.Empty, new ArraySegment<byte>(payload, 1, length - 1));
         }
 
-        if (payload.Length < 5)
+        if (length < 5)
         {
             throw new IpcProtocolViolationException("Failure result payload is too short.");
         }
@@ -64,7 +70,7 @@ internal static class ResultCodec
         string message;
         try
         {
-            message = new UTF8Encoding(false, true).GetString(payload, 5, payload.Length - 5);
+            message = new UTF8Encoding(false, true).GetString(payload, 5, length - 5);
         }
         catch (ArgumentException)
         {

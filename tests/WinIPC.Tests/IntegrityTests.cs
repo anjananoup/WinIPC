@@ -58,7 +58,7 @@ public class IntegrityTests
         {
             using IpcClient client = NewClient(transport, "mismatch", configure: o => o.Security.MessageIntegrity = IpcMessageIntegrity.None);
             IpcSecurityMismatchException ex = await Assert.ThrowsAsync<IpcSecurityMismatchException>(() => client.ConnectAsync());
-            Assert.Contains("Hmac", ex.Message, StringComparison.Ordinal);
+            Assert.Contains("Auto", ex.Message, StringComparison.Ordinal);
             Assert.True(hostLog.Has(IpcEventIds.SecurityMismatch));
             Assert.Empty(host.Sessions);
         }
@@ -392,7 +392,7 @@ public class IntegrityTests
         (IpcHost host, TestLogger log, Task<IpcDisconnectReason> disconnected, IIpcConnection raw, _, long seq) = await RawSessionAsync("otherkey");
         using (host)
         using (raw)
-        using (var forged = new FrameMac(Key, OtherKey))
+        using (var forged = new HmacFrameMac(Key, OtherKey))
         {
             await WriteAsync(raw.Stream, Request(++seq, forged));
             Assert.Equal(IpcDisconnectReason.ProtocolViolation, await disconnected.WaitAsync(TimeSpan.FromSeconds(5)));
@@ -429,7 +429,7 @@ public class IntegrityTests
             Frame? response = await FrameCodec.ReadAsync(raw.Stream, header, 4096, CancellationToken.None, mac);
             Assert.NotNull(response);
 
-            using var reflect = new FrameMac(new byte[32], new byte[32]);
+            using var reflect = new HmacFrameMac(new byte[32], new byte[32]);
             byte[] asIfFromHost = FrameCodec.Encode(FrameKind.Command, FrameFlags.None, ++seq, 99, 0, FrameCodec.EncodeAction("echo"), Encoding.UTF8.GetBytes("x"));
             await WriteAsync(raw.Stream, asIfFromHost);
             await WriteAsync(raw.Stream, new byte[FrameMac.TagSize]);

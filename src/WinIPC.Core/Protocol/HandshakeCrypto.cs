@@ -15,6 +15,7 @@ internal static class HandshakeCrypto
     private static readonly byte[] StreamJoinLabel = Encoding.ASCII.GetBytes("WinIPC/1 stream join");
     private static readonly byte[] StreamJoinedLabel = Encoding.ASCII.GetBytes("WinIPC/1 stream joined");
     private static readonly byte[] StreamKeyLabel = Encoding.ASCII.GetBytes("WinIPC/1 stream key");
+    private static readonly byte[] GcmKeyLabel = Encoding.ASCII.GetBytes("WinIPC/1 aes-gcm frame key");
 
     public static byte[] RandomBytes(int count)
     {
@@ -69,6 +70,9 @@ internal static class HandshakeCrypto
     /// <summary>The stream connection's own key; its direction keys come from <see cref="DirectionKeys"/>.</summary>
     public static byte[] StreamKey(byte[] sessionKey, byte[] ticket) => Mac(sessionKey, StreamKeyLabel, ticket);
 
+    /// <summary>The AES-256-GCM key for one direction, derived from that direction's key.</summary>
+    public static byte[] GcmKey(byte[] directionKey) => Mac(directionKey, GcmKeyLabel);
+
     /// <summary>Compares in time that depends only on the length.</summary>
     public static bool FixedTimeEquals(byte[] a, byte[] b)
     {
@@ -100,66 +104,271 @@ internal static class HandshakeCrypto
 }
 
 /// <summary>
-/// Per-frame authentication: HMAC-SHA256 over the whole frame as sent (header, action and payload), truncated to 16 bytes
-/// and appended to the frame. Each direction has its own key, so a frame can't be reflected back to its sender; the
-/// sequence number inside the header stops replay and reordering. Not thread-safe: one reader and one writer use it.
+/// Per-frame authentication: a 16-byte tag over the whole frame as sent (header, action and payload), appended to the
+/// frame. Each direction has its own key, so a frame can't be reflected back to its sender; the sequence number inside
+/// the header stops replay and reordering. Not thread-safe: one reader and one writer use it.
 /// </summary>
-internal sealed class FrameMac : IDisposable
+internal abstract class FrameMac : IDisposable
 {
     public const int TagSize = 16;
+
+    /// <summary>
+    /// True when a frame can be signed and checked piece by piece as it is written or read
+    /// (<see cref="AppendSend"/>, <see cref="AppendReceive"/>). Otherwise the whole frame is needed at once.
+    /// </summary>
+    public abstract bool Incremental { get; }
+
+    /// <summary>The algorithm.</summary>
+    public abstract IpcMessageIntegrity Integrity { get; }
+
+    /// <summary>Creates the MAC for a negotiated algorithm (<see cref="IpcMessageIntegrity.Hmac"/> or <see cref="IpcMessageIntegrity.AesGcm"/>).</summary>
+    public static FrameMac Create(IpcMessageIntegrity integrity, byte[] sendKey, byte[] receiveKey)
+    {
+        switch (integrity)
+        {
+            case IpcMessageIntegrity.Hmac:
+                return new HmacFrameMac(sendKey, receiveKey);
+#if NET
+            case IpcMessageIntegrity.AesGcm when GcmFrameMac.IsSupported:
+                return new GcmFrameMac(HandshakeCrypto.GcmKey(sendKey), HandshakeCrypto.GcmKey(receiveKey));
+#endif
+            default:
+                throw new ArgumentException($"Message integrity {integrity} is not available here.", nameof(integrity));
+        }
+    }
+
+    /// <summary>True when this build and machine can use <see cref="IpcMessageIntegrity.AesGcm"/>.</summary>
+    public static bool AesGcmSupported
+    {
+        get
+        {
+#if NET
+            return GcmFrameMac.IsSupported;
+#else
+            return false;
+#endif
+        }
+    }
+
+    /// <summary>Writes the tag of buffer[0..length) into buffer[length..length+16).</summary>
+    public void Sign(byte[] buffer, int length) => Sign(buffer, 0, length);
+
+    /// <summary>Writes the tag of the frame at buffer[offset..offset+length) into the 16 bytes that follow it.</summary>
+    public abstract void Sign(byte[] buffer, int offset, int length);
+
+    /// <summary>
+    /// Writes the tag of a frame given as two parts: <paramref name="head"/> (header, action and the payload's first
+    /// byte, if any) and <paramref name="rest"/> (the rest of the payload).
+    /// </summary>
+    public abstract void SignParts(ReadOnlySpan<byte> head, ReadOnlySpan<byte> rest, Span<byte> tag);
+
+    /// <summary>Adds part of an outgoing frame. Call <see cref="FinishSend"/> after the last part. Needs <see cref="Incremental"/>.</summary>
+    public virtual void AppendSend(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+    /// <summary>Writes the tag of everything appended since the last frame into destination[offset..offset+16).</summary>
+    public virtual void FinishSend(byte[] destination, int offset) => throw new NotSupportedException();
+
+    public bool Verify(byte[] header, byte[] action, byte[] payload, byte[] tag) => Verify(header, action, payload, payload.Length, tag);
+
+    /// <summary>Checks a frame whose payload is the first <paramref name="payloadLength"/> bytes of <paramref name="payload"/>.</summary>
+    public abstract bool Verify(byte[] header, byte[] action, byte[] payload, int payloadLength, byte[] tag);
+
+    /// <summary>Adds part of an incoming frame as it arrives. Call <see cref="FinishReceive"/> after the last part. Needs <see cref="Incremental"/>.</summary>
+    public virtual void AppendReceive(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+    /// <summary>Checks <paramref name="tag"/> against everything appended since the last frame.</summary>
+    public virtual bool FinishReceive(byte[] tag) => throw new NotSupportedException();
+
+    public abstract void Dispose();
+
+    /// <summary>Compares two 16-byte tags in constant time.</summary>
+    protected static bool TagsEqual(ReadOnlySpan<byte> expected, ReadOnlySpan<byte> actual)
+    {
+#if NET
+        return CryptographicOperations.FixedTimeEquals(expected.Slice(0, TagSize), actual.Slice(0, TagSize));
+#else
+        int diff = 0;
+        for (int i = 0; i < TagSize; i++)
+        {
+            diff |= expected[i] ^ actual[i];
+        }
+
+        return diff == 0;
+#endif
+    }
+}
+
+/// <summary>
+/// HMAC-SHA256 truncated to 16 bytes. Works on every target framework and can be computed while a frame is still being
+/// written or read.
+/// </summary>
+internal sealed class HmacFrameMac : FrameMac
+{
     private const int HashSize = 32;
 
     // IncrementalHash keeps the keyed state between frames, so a frame costs no key setup and (on .NET 8) no allocation.
     private readonly IncrementalHash _send;
     private readonly IncrementalHash _receive;
 
-    public FrameMac(byte[] sendKey, byte[] receiveKey)
+    public HmacFrameMac(byte[] sendKey, byte[] receiveKey)
     {
         _send = IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, sendKey);
         _receive = IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, receiveKey);
     }
 
-    /// <summary>Writes the tag of buffer[0..length) into buffer[length..length+16).</summary>
-    public void Sign(byte[] buffer, int length)
+    public override bool Incremental => true;
+
+    public override IpcMessageIntegrity Integrity => IpcMessageIntegrity.Hmac;
+
+    public override void Sign(byte[] buffer, int offset, int length)
     {
-        _send.AppendData(buffer, 0, length);
+        _send.AppendData(buffer, offset, length);
+        FinishSend(buffer, offset + length);
+    }
+
+    public override void SignParts(ReadOnlySpan<byte> head, ReadOnlySpan<byte> rest, Span<byte> tag)
+    {
 #if NET
+        _send.AppendData(head);
+        _send.AppendData(rest);
         Span<byte> hash = stackalloc byte[HashSize];
         _send.TryGetHashAndReset(hash, out _);
-        hash.Slice(0, TagSize).CopyTo(buffer.AsSpan(length));
+        hash.Slice(0, TagSize).CopyTo(tag);
 #else
-        byte[] hash = _send.GetHashAndReset();
-        Buffer.BlockCopy(hash, 0, buffer, length, TagSize);
+        _send.AppendData(head.ToArray());
+        _send.AppendData(rest.ToArray());
+        _send.GetHashAndReset().AsSpan(0, TagSize).CopyTo(tag);
 #endif
     }
 
-    public bool Verify(byte[] header, byte[] action, byte[] payload, byte[] tag) => Verify(header, action, payload, payload.Length, tag);
+    public override void AppendSend(byte[] buffer, int offset, int count) => _send.AppendData(buffer, offset, count);
 
-    /// <summary>Checks a frame whose payload is the first <paramref name="payloadLength"/> bytes of <paramref name="payload"/>.</summary>
-    public bool Verify(byte[] header, byte[] action, byte[] payload, int payloadLength, byte[] tag)
+    public override void FinishSend(byte[] destination, int offset)
+    {
+#if NET
+        Span<byte> hash = stackalloc byte[HashSize];
+        _send.TryGetHashAndReset(hash, out _);
+        hash.Slice(0, TagSize).CopyTo(destination.AsSpan(offset));
+#else
+        byte[] hash = _send.GetHashAndReset();
+        Buffer.BlockCopy(hash, 0, destination, offset, TagSize);
+#endif
+    }
+
+    public override bool Verify(byte[] header, byte[] action, byte[] payload, int payloadLength, byte[] tag)
     {
         _receive.AppendData(header, 0, header.Length);
         _receive.AppendData(action, 0, action.Length);
         _receive.AppendData(payload, 0, payloadLength);
+        return FinishReceive(tag);
+    }
+
+    public override void AppendReceive(byte[] buffer, int offset, int count) => _receive.AppendData(buffer, offset, count);
+
+    public override bool FinishReceive(byte[] tag)
+    {
 #if NET
         Span<byte> expected = stackalloc byte[HashSize];
         _receive.TryGetHashAndReset(expected, out _);
-        return CryptographicOperations.FixedTimeEquals(expected.Slice(0, TagSize), tag.AsSpan(0, TagSize));
+        return TagsEqual(expected, tag);
 #else
-        byte[] expected = _receive.GetHashAndReset();
-        int diff = 0;
-        for (int i = 0; i < TagSize; i++)
-        {
-            diff |= expected[i] ^ tag[i];
-        }
-
-        return diff == 0;
+        return TagsEqual(_receive.GetHashAndReset(), tag);
 #endif
     }
 
-    public void Dispose()
+    public override void Dispose()
     {
         _send.Dispose();
         _receive.Dispose();
     }
 }
+
+#if NET
+/// <summary>
+/// AES-256-GCM used as a MAC (the tag is GMAC over the frame), with the frame's sequence number as the nonce. Runs at
+/// memory speed on CPUs with AES instructions, about 15 times faster than HMAC-SHA256. The frame is split in two:
+/// the head (header, action and the payload's first byte) is the "plaintext" whose ciphertext is thrown away, the rest
+/// of the payload is the associated data; the tag covers both. A nonce is never reused under a key: each session and
+/// stream connection has its own keys, and the sender's sequence number only grows.
+/// </summary>
+internal sealed class GcmFrameMac : FrameMac
+{
+    // Header, the longest action and one payload byte.
+    private const int MaxHeadLength = FrameCodec.HeaderSize + FrameCodec.MaxActionLength + 1;
+    private const int NonceSize = 12;
+
+    private readonly AesGcm _send;
+    private readonly AesGcm _receive;
+
+    public GcmFrameMac(byte[] sendKey, byte[] receiveKey)
+    {
+        _send = new AesGcm(sendKey, TagSize);
+        _receive = new AesGcm(receiveKey, TagSize);
+    }
+
+    /// <summary>AES-GCM is available and hardware accelerated.</summary>
+    public static bool IsSupported =>
+        AesGcm.IsSupported
+        && ((System.Runtime.Intrinsics.X86.Aes.IsSupported && System.Runtime.Intrinsics.X86.Pclmulqdq.IsSupported)
+            || System.Runtime.Intrinsics.Arm.Aes.IsSupported);
+
+    public override bool Incremental => false;
+
+    public override IpcMessageIntegrity Integrity => IpcMessageIntegrity.AesGcm;
+
+    public override void Sign(byte[] buffer, int offset, int length)
+    {
+        int headLength = HeadLength(buffer.AsSpan(offset, FrameCodec.HeaderSize), length - FrameCodec.HeaderSize);
+        Span<byte> frame = buffer.AsSpan(offset, length);
+        SignParts(frame.Slice(0, headLength), frame.Slice(headLength), buffer.AsSpan(offset + length, TagSize));
+    }
+
+    public override void SignParts(ReadOnlySpan<byte> head, ReadOnlySpan<byte> rest, Span<byte> tag)
+    {
+        Span<byte> nonce = stackalloc byte[NonceSize];
+        Nonce(head, nonce);
+        Span<byte> discarded = stackalloc byte[MaxHeadLength];
+        _send.Encrypt(nonce, head, discarded.Slice(0, head.Length), tag, rest);
+    }
+
+    public override bool Verify(byte[] header, byte[] action, byte[] payload, int payloadLength, byte[] tag)
+    {
+        Span<byte> head = stackalloc byte[MaxHeadLength];
+        int first = payloadLength > 0 ? 1 : 0;
+        int headLength = FrameCodec.HeaderSize + action.Length + first;
+        header.AsSpan(0, FrameCodec.HeaderSize).CopyTo(head);
+        action.AsSpan().CopyTo(head.Slice(FrameCodec.HeaderSize));
+        if (first == 1)
+        {
+            head[FrameCodec.HeaderSize + action.Length] = payload[0];
+        }
+
+        Span<byte> nonce = stackalloc byte[NonceSize];
+        Nonce(head, nonce);
+        Span<byte> discarded = stackalloc byte[MaxHeadLength];
+        Span<byte> expected = stackalloc byte[TagSize];
+        _receive.Encrypt(nonce, head.Slice(0, headLength), discarded.Slice(0, headLength), expected, payload.AsSpan(first, payloadLength - first));
+        return TagsEqual(expected, tag);
+    }
+
+    public override void Dispose()
+    {
+        _send.Dispose();
+        _receive.Dispose();
+    }
+
+    /// <summary>The head's length: header, action and the payload's first byte.</summary>
+    private static int HeadLength(ReadOnlySpan<byte> header, int actionAndPayloadLength)
+    {
+        int actionLength = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(header.Slice(6));
+        return FrameCodec.HeaderSize + actionLength + (actionAndPayloadLength > actionLength ? 1 : 0);
+    }
+
+    /// <summary>Four zero bytes, then the frame's 8-byte sequence number from the header.</summary>
+    private static void Nonce(ReadOnlySpan<byte> head, Span<byte> nonce)
+    {
+        nonce.Slice(0, 4).Clear();
+        head.Slice(8, 8).CopyTo(nonce.Slice(4));
+    }
+}
+#endif

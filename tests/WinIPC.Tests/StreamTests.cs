@@ -419,12 +419,20 @@ public sealed class StreamTests : IDisposable
         Frame? accept = await FrameCodec.ReadAsync(raw.Stream, header, 4096, CancellationToken.None);
         Assert.Equal(FrameKind.StreamAccept, accept!.Kind);
 
-        // The receiver is stuck writing the first chunk; four more exceed the window of two.
+        // The receiver is stuck writing the first chunk; four more exceed the window of two. The host may close the
+        // stream connection before the last ones are written, which is the point of the test.
         for (long i = 0; i < 5; i++)
         {
             byte[] chunk = new byte[8 + OddChunk];
             System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(chunk, i);
-            await Send(FrameKind.StreamChunk, 7, null, chunk);
+            try
+            {
+                await Send(FrameKind.StreamChunk, 7, null, chunk);
+            }
+            catch (IOException) when (i >= 2)
+            {
+                break;
+            }
         }
 
         Assert.True(await TaskTestExtensions.EventuallyAsync(() => pair.HostLog.Entries.Any(e => e.Message.IndexOf("without waiting for acknowledgements", StringComparison.Ordinal) >= 0)));

@@ -34,8 +34,9 @@ Console.WriteLine("|---|---|---|---|---|---|---|");
 var subjects = new List<ISubject>();
 if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
 {
-    subjects.Add(new WinIpcSubject(hmac: true));
-    subjects.Add(new WinIpcSubject(hmac: false));
+    subjects.Add(new WinIpcSubject(IpcMessageIntegrity.Auto));
+    subjects.Add(new WinIpcSubject(IpcMessageIntegrity.Hmac));
+    subjects.Add(new WinIpcSubject(IpcMessageIntegrity.None));
 }
 
 subjects.Add(new RawPipeSubject());
@@ -44,15 +45,41 @@ subjects.Add(new StreamJsonRpcSubject());
 subjects.Add(new GrpcNamedPipesSubject());
 subjects.Add(new ServiceWireSubject());
 
+// An unreported warm-up run first. Whatever runs first in a process is slower (JIT, thread pool growth), and in an
+// interleaved run that effect was larger than the differences being measured.
+if (only is null)
+{
+    await using ISubject warmUp = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? new WinIpcSubject(IpcMessageIntegrity.Hmac) : new RawPipeSubject();
+    await warmUp.StartAsync("cmp-warmup-" + Guid.NewGuid().ToString("N")[..8]);
+    await Latency(warmUp, 1024, 5000);
+    await Latency(warmUp, 64 * 1024, 1000);
+    await Latency(warmUp, 1024 * 1024, 100);
+    if (warmUp.SupportsConcurrency)
+    {
+        await Throughput(warmUp);
+    }
+}
+
 foreach (ISubject subject in subjects.Where(s => only is null || s.Name.Contains(only, StringComparison.OrdinalIgnoreCase)))
 {
     try
     {
         await subject.StartAsync("cmp-" + Guid.NewGuid().ToString("N")[..12]);
-        (double p50, double p99) small = await Latency(subject, 1024, 5000);
-        (double p50, double _) medium = await Latency(subject, 64 * 1024, 1000);
-        (double p50, double _) large = await Latency(subject, 1024 * 1024, 100);
-        string throughput = subject.SupportsConcurrency ? Rate(await Throughput(subject)) : "n/a (one call at a time)";
+
+        // Two full passes; the second is reported. The first lets the JIT, the thread pool and the OS settle, so the
+        // library measured first in the process isn't at a disadvantage.
+        (double p50, double p99) small = default;
+        (double p50, double _) medium = default;
+        (double p50, double _) large = default;
+        string throughput = "n/a (one call at a time)";
+        for (int pass = 0; pass < 2; pass++)
+        {
+            small = await Latency(subject, 1024, 5000);
+            medium = await Latency(subject, 64 * 1024, 1000);
+            large = await Latency(subject, 1024 * 1024, 100);
+            throughput = subject.SupportsConcurrency ? Rate(await Throughput(subject)) : throughput;
+        }
+
         Console.WriteLine($"| {subject.Name} | {subject.Setup} | {Us(small.p50)} | {Us(small.p99)} | {Us(medium.p50)} | {Us(large.p50)} | {throughput} |");
     }
     catch (Exception ex)
@@ -92,15 +119,18 @@ static async Task<double> Throughput(ISubject subject)
     byte[] body = new byte[256];
     const int workers = 64;
     const int perWorker = 1000;
+    await Run(perWorker / 10); // warm-up
     var watch = Stopwatch.StartNew();
-    await Task.WhenAll(Enumerable.Range(0, workers).Select(async _ =>
+    await Run(perWorker);
+    return workers * perWorker / watch.Elapsed.TotalSeconds;
+
+    Task Run(int calls) => Task.WhenAll(Enumerable.Range(0, workers).Select(async _ =>
     {
-        for (int i = 0; i < perWorker; i++)
+        for (int i = 0; i < calls; i++)
         {
             Check(await subject.EchoAsync(body).ConfigureAwait(false), body.Length);
         }
     }));
-    return workers * perWorker / watch.Elapsed.TotalSeconds;
 }
 
 static void Check(byte[] reply, int size)
@@ -132,21 +162,26 @@ internal interface ISubject : IAsyncDisposable
 
 internal sealed class WinIpcSubject : ISubject
 {
-    private readonly bool _hmac;
+    private readonly IpcMessageIntegrity _integrity;
     private IpcHost? _host;
     private IpcClient? _client;
 
-    public WinIpcSubject(bool hmac) => _hmac = hmac;
+    public WinIpcSubject(IpcMessageIntegrity integrity) => _integrity = integrity;
 
-    public string Name => "WinIPC 1.0.0-rc.1";
+    public string Name => "WinIPC 1.0.0-rc.2";
 
-    public string Setup => _hmac ? "defaults (handshake, peer checks, per-frame HMAC)" : "per-frame HMAC off";
+    public string Setup => _integrity switch
+    {
+        IpcMessageIntegrity.Auto => "defaults (handshake, peer checks, per-frame AES-GCM tag)",
+        IpcMessageIntegrity.Hmac => "per-frame HMAC-SHA256 (the .NET Framework build's default)",
+        _ => "per-frame integrity off",
+    };
 
     public bool SupportsConcurrency => true;
 
     public async Task StartAsync(string pipeName)
     {
-        IpcMessageIntegrity integrity = _hmac ? IpcMessageIntegrity.Hmac : IpcMessageIntegrity.None;
+        IpcMessageIntegrity integrity = _integrity;
         _host = new IpcHostBuilder(pipeName).UseNamedPipes().Configure(o =>
         {
             o.Security.MessageIntegrity = integrity;

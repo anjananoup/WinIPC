@@ -13,13 +13,13 @@ using WinIPC.Windows;
 
 // WinIPC benchmarks. A plain console app with no benchmark framework, so it also runs as a Native AOT binary.
 //
-//   WinIPC.Benchmarks [all|latency|throughput|events|transfer] [--pipes] [--hmac|--no-hmac] [--size 10GB] [--chunk 2MB]
+//   WinIPC.Benchmarks [all|latency|throughput|events|transfer|crypto] [--pipes] [--hmac|--gcm|--no-hmac] [--size 10GB] [--chunk 2MB]
 //
 // --pipes uses named pipes (Windows); the default is the in-memory transport, which measures the library itself.
 // Results are indicative: run on an idle machine, Release build, and compare runs on the same machine only.
 
 var settings = Settings.Parse(args);
-Console.WriteLine($"WinIPC benchmarks: {settings.TransportName}, integrity {(settings.Hmac ? "HMAC" : "none")}, {RuntimeInformation.OSDescription}, {RuntimeInformation.FrameworkDescription}, {Environment.ProcessorCount} CPUs");
+Console.WriteLine($"WinIPC benchmarks: {settings.TransportName}, integrity {settings.Integrity}, {RuntimeInformation.OSDescription}, {RuntimeInformation.FrameworkDescription}, {Environment.ProcessorCount} CPUs");
 
 switch (settings.Mode)
 {
@@ -35,6 +35,9 @@ switch (settings.Mode)
     case "transfer":
         await Benchmarks.TransferAsync(settings);
         break;
+    case "crypto":
+        Benchmarks.Crypto();
+        break;
     case "all":
         await Benchmarks.LatencyAsync(settings);
         await Benchmarks.ThroughputAsync(settings);
@@ -42,7 +45,7 @@ switch (settings.Mode)
         await Benchmarks.TransferAsync(settings);
         break;
     default:
-        Console.WriteLine("Usage: WinIPC.Benchmarks [all|latency|throughput|events|transfer] [--pipes] [--no-hmac] [--size 1GB] [--chunk 2MB]");
+        Console.WriteLine("Usage: WinIPC.Benchmarks [all|latency|throughput|events|transfer|crypto] [--pipes] [--hmac|--gcm|--no-hmac] [--size 1GB] [--chunk 2MB]");
         return 1;
 }
 
@@ -54,7 +57,7 @@ internal sealed class Settings
 
     public bool Pipes { get; private set; }
 
-    public bool Hmac { get; private set; } = true;
+    public IpcMessageIntegrity Integrity { get; private set; } = IpcMessageIntegrity.Auto;
 
     public long TransferSize { get; private set; } = 1L << 30;
 
@@ -73,10 +76,13 @@ internal sealed class Settings
                     s.Pipes = true;
                     break;
                 case "--hmac":
-                    s.Hmac = true;
+                    s.Integrity = IpcMessageIntegrity.Hmac;
+                    break;
+                case "--gcm":
+                    s.Integrity = IpcMessageIntegrity.AesGcm;
                     break;
                 case "--no-hmac":
-                    s.Hmac = false;
+                    s.Integrity = IpcMessageIntegrity.None;
                     break;
                 case "--size" when i + 1 < args.Length:
                     s.TransferSize = ParseSize(args[++i]);
@@ -120,6 +126,117 @@ internal sealed class Settings
 
 internal static class Benchmarks
 {
+    /// <summary>Cost of one frame tag with each algorithm, by frame size, using the same .NET APIs as the library.</summary>
+    public static void Crypto()
+    {
+        Console.WriteLine($"AES-GCM supported: {AesGcm.IsSupported}, AES-NI: {System.Runtime.Intrinsics.X86.Aes.IsSupported}");
+        Console.WriteLine();
+        Console.WriteLine("| Frame | HMAC-SHA256 per frame | AES-GCM per frame | HMAC MB/s | AES-GCM MB/s |");
+        Console.WriteLine("|---|---|---|---|---|");
+        byte[] key = new byte[32];
+        using var hmac = IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, key);
+        using var gcm = new AesGcm(key, 16);
+        byte[] tag = new byte[32];
+        byte[] nonce = new byte[12];
+        byte[] discarded = new byte[64];
+        foreach (int size in new[] { 64, 300, 4096, 64 * 1024, 1024 * 1024 })
+        {
+            byte[] frame = new byte[size];
+            int iterations = Math.Max(20, (int)(200L * 1024 * 1024 / size));
+            double hmacUs = Time(() =>
+            {
+                hmac.AppendData(frame);
+                hmac.TryGetHashAndReset(tag, out _);
+            });
+            double gcmUs = Time(() => gcm.Encrypt(nonce, frame.AsSpan(0, 33), discarded.AsSpan(0, 33), tag.AsSpan(0, 16), frame.AsSpan(33)));
+            Console.WriteLine($"| {Size(size)} | {hmacUs:F2} µs | {gcmUs:F2} µs | {size / hmacUs:F0} | {size / gcmUs:F0} |");
+
+            double Time(Action tagOnce)
+            {
+                for (int i = 0; i < Math.Max(5, iterations / 10); i++)
+                {
+                    tagOnce();
+                }
+
+                var watch = Stopwatch.StartNew();
+                for (int i = 0; i < iterations; i++)
+                {
+                    tagOnce();
+                }
+
+                return watch.Elapsed.TotalMilliseconds * 1000 / iterations;
+            }
+        }
+
+        // Four threads at once, each with its own keys, as in a process that hosts and connects several sessions.
+        Console.WriteLine();
+        Console.WriteLine("| Frame | 4 threads: HMAC per frame | 4 threads: AES-GCM per frame |");
+        Console.WriteLine("|---|---|---|");
+        foreach (int size in new[] { 64, 300, 4096 })
+        {
+            double hmacUs = Parallel4(size, gcm: false);
+            double gcmUs = Parallel4(size, gcm: true);
+            Console.WriteLine($"| {Size(size)} | {hmacUs:F2} µs | {gcmUs:F2} µs |");
+        }
+
+        static double Parallel4(int size, bool gcm)
+        {
+            const int Iterations = 400_000;
+            var ready = new Barrier(4);
+            double[] perThread = new double[4];
+            Thread[] threads = Enumerable.Range(0, 4).Select(t => new Thread(() =>
+            {
+                byte[] frame = new byte[size];
+                byte[] key = new byte[32];
+                key[0] = (byte)t;
+                byte[] tag = new byte[32];
+                byte[] nonce = new byte[12];
+                byte[] discarded = new byte[64];
+                using var hmac = IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, key);
+                using var aes = new AesGcm(key, 16);
+                for (int i = 0; i < Iterations / 10; i++)
+                {
+                    Once();
+                }
+
+                ready.SignalAndWait();
+                var watch = Stopwatch.StartNew();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    Once();
+                }
+
+                perThread[t] = watch.Elapsed.TotalMilliseconds * 1000 / Iterations;
+
+                void Once()
+                {
+                    if (gcm)
+                    {
+                        aes.Encrypt(nonce, frame.AsSpan(0, 33), discarded.AsSpan(0, 33), tag.AsSpan(0, 16), frame.AsSpan(33));
+                    }
+                    else
+                    {
+                        hmac.AppendData(frame);
+                        hmac.TryGetHashAndReset(tag, out _);
+                    }
+                }
+            })).ToArray();
+            foreach (Thread thread in threads)
+            {
+                thread.Start();
+            }
+
+            foreach (Thread thread in threads)
+            {
+                thread.Join();
+            }
+
+            return perThread.Average();
+        }
+
+        static string Size(int bytes) => bytes >= 1024 * 1024 ? $"{bytes / (1024 * 1024)} MB" : bytes >= 1024 ? $"{bytes / 1024} KB" : $"{bytes} B";
+    }
+
     private const int Batch = 512;
 
     private static int _endpointCounter;
@@ -239,7 +356,7 @@ internal static class Benchmarks
             IIpcTransport transport = settings.CreateTransport();
             using IpcHost host = new IpcHostBuilder(endpoint).UseTransport(transport).Configure(o =>
             {
-                o.Security.MessageIntegrity = settings.Hmac ? IpcMessageIntegrity.Hmac : IpcMessageIntegrity.None;
+                o.Security.MessageIntegrity = settings.Integrity;
                 o.MaxConnections = Math.Max(o.MaxConnections, subscribers + 4);
             }).Build();
             host.Events.Topic("tick", t => t.MaxQueuedEvents = 2 * Batch);
@@ -257,7 +374,7 @@ internal static class Benchmarks
                     IpcClient client = new IpcClientBuilder(endpoint).UseTransport(transport)
                         .Configure(o =>
                         {
-                            o.Security.MessageIntegrity = settings.Hmac ? IpcMessageIntegrity.Hmac : IpcMessageIntegrity.None;
+                            o.Security.MessageIntegrity = settings.Integrity;
                             o.MaxQueuedReceivedEvents = 4 * Batch;
                         }).Build();
                     clients.Add(client);
@@ -381,7 +498,7 @@ internal static class Benchmarks
         {
             string endpoint = NextEndpoint();
             IIpcTransport transport = settings.CreateTransport();
-            IpcMessageIntegrity integrity = settings.Hmac ? IpcMessageIntegrity.Hmac : IpcMessageIntegrity.None;
+            IpcMessageIntegrity integrity = settings.Integrity;
             IpcHost host = new IpcHostBuilder(endpoint).UseTransport(transport).Configure(o =>
             {
                 o.Security.MessageIntegrity = integrity;
