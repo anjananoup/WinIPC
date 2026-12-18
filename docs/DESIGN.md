@@ -470,6 +470,16 @@ Two opt-in ways keep large requests, responses and commands from allocating a ne
 
 A 1 MB echo with `IpcPayload` allocates about 7 KB per call instead of about 2 MB, and runs in roughly half the time (BENCHMARKS.md). Events and stream messages still use `Serialize(T)`, because one event body is shared by every subscriber's queue.
 
+### 9.4 Receive path and event fan-out (after rc.2)
+Profiling 100 subscribers showed most of the cost was per delivery, not per event: tasks, closures and small arrays allocated on both ends for every subscriber. Four changes cut what each delivery allocates from about 1.56 KB to about 450 B:
+
+- **Buffered frame reader.** A session reads its stream through a 64 KB buffer rented from the pool (`FrameReader`). A frame already in the buffer, whole, is checked and parsed with no stream call, no task and no copy of its header, action or tag. One read usually brings many small frames. A frame larger than the buffer is read straight into its payload array, in slices hashed as they arrive. Only the payload array, or the pooled buffer, and the `Frame` object are allocated per frame. The reader owns everything read from the stream, so once the handshake starts nothing else reads it. The buffer goes back to the pool when the read loop ends.
+- **Action names decoded once.** The reader keeps the last 16 action names it decoded, compared byte by byte, so a stream of frames for one action or topic doesn't build a new string each time. Only valid UTF-8 goes into this small, fixed-size cache. A peer that cycles through many names makes the cache useless, but it can't grow it.
+- **One event frame for every subscriber.** The host builds one immutable outgoing frame per event and queues it on every subscriber's session. Each write loop still gives it that session's sequence number and its own tag, because keys are per session. The sticky event of a topic is the same frame.
+- **Handlers called directly.** With no `HandlerSynchronizationContext`, the event loop (already on the thread pool) calls each handler itself instead of through `Task.Run`. A handler that finishes synchronously costs no task, closure or state machine. A handler that is still running is awaited before the next one starts, as before. On the client, the sender stamped by the host is decoded once per publisher and reused while it repeats.
+
+On a 4-core Linux VM over Unix domain sockets (in-process, so publisher, host and 100 clients share the CPUs), 100-subscriber fan-out went from about 2,500–3,100 to 4,000–6,400 events per second. BENCHMARKS.md has the Windows named-pipe numbers from CI.
+
 ---
 
 ## 10. Frame format (v1)

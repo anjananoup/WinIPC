@@ -6,7 +6,7 @@ using System.Threading.Tasks;
 namespace WinIPC.Windows.Pipes;
 
 /// <summary>
-/// The stream a named pipe connection hands to the session. Small reads are served from a 64 KB read-ahead buffer, writes
+/// The stream a named pipe connection hands to the session. Small reads are served from a 4 KB read-ahead buffer, writes
 /// go straight to the pipe, and <see cref="Flush"/> does nothing.
 /// </summary>
 /// <remarks>
@@ -16,21 +16,25 @@ namespace WinIPC.Windows.Pipes;
 /// on the pool), capping a session at about 16k frames per second. Back-pressure doesn't need it: a write still waits when
 /// the pipe's buffer is full.
 /// <para>
-/// Reading a frame takes up to three reads (header, action, payload). On an overlapped pipe each read is a completion-port
-/// round trip, so the read-ahead buffer lets one read deliver many small frames. Reads of at least the buffer's size go
-/// straight to the pipe once the buffer is empty. One reader at a time, as the session's read loop guarantees.
+/// Code that reads a frame in pieces (header, action, payload, tag) would pay a completion-port round trip per piece on an
+/// overlapped pipe; the read-ahead buffer serves those small reads. Sessions read through their own 64 KB frame buffer
+/// (<c>FrameReader</c>), whose reads are large and go straight to the pipe, so the read-ahead buffer is only allocated
+/// for small reads (the host's first handshake frame, stream connections). Reads of at least its size go straight to
+/// the pipe once it is empty. One reader at a time, as the session's read loop guarantees.
 /// </para>
 /// </remarks>
 internal sealed class PipeConnectionStream : Stream
 {
-    private const int ReadAheadSize = 64 * 1024;
+    private const int ReadAheadSize = 4 * 1024;
 
     private readonly Stream _pipe;
-    private readonly byte[] _readAhead = new byte[ReadAheadSize];
+    private byte[]? _readAhead;
     private int _readStart;
     private int _readEnd;
 
     public PipeConnectionStream(Stream pipe) => _pipe = pipe;
+
+    private byte[] ReadAheadBuffer => _readAhead ??= new byte[ReadAheadSize];
 
     public override bool CanRead => _pipe.CanRead;
 
@@ -54,7 +58,7 @@ internal sealed class PipeConnectionStream : Stream
             return _pipe.Read(buffer, offset, count);
         }
 
-        return Fill(_pipe.Read(_readAhead, 0, ReadAheadSize)) ? TakeBuffered(buffer, offset, count) : 0;
+        return Fill(_pipe.Read(ReadAheadBuffer, 0, ReadAheadSize)) ? TakeBuffered(buffer, offset, count) : 0;
     }
 
     public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
@@ -108,21 +112,21 @@ internal sealed class PipeConnectionStream : Stream
 
     private async Task<int> ReadAheadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
     {
-        int read = await _pipe.ReadAsync(_readAhead, 0, ReadAheadSize, cancellationToken).ConfigureAwait(false);
+        int read = await _pipe.ReadAsync(ReadAheadBuffer, 0, ReadAheadSize, cancellationToken).ConfigureAwait(false);
         return Fill(read) ? TakeBuffered(buffer, offset, count) : 0;
     }
 
 #if NET8_0_OR_GREATER
     private async ValueTask<int> ReadAheadAsync(Memory<byte> buffer, CancellationToken cancellationToken)
     {
-        int read = await _pipe.ReadAsync(_readAhead.AsMemory(), cancellationToken).ConfigureAwait(false);
+        int read = await _pipe.ReadAsync(ReadAheadBuffer.AsMemory(), cancellationToken).ConfigureAwait(false);
         return Fill(read) ? TakeBuffered(buffer.Span) : 0;
     }
 
     private int TakeBuffered(Span<byte> destination)
     {
         int n = Math.Min(destination.Length, _readEnd - _readStart);
-        _readAhead.AsSpan(_readStart, n).CopyTo(destination);
+        _readAhead!.AsSpan(_readStart, n).CopyTo(destination);
         _readStart += n;
         return n;
     }
@@ -138,7 +142,12 @@ internal sealed class PipeConnectionStream : Stream
     private int TakeBuffered(byte[] buffer, int offset, int count)
     {
         int n = Math.Min(count, _readEnd - _readStart);
-        Buffer.BlockCopy(_readAhead, _readStart, buffer, offset, n);
+        if (n == 0)
+        {
+            return 0;
+        }
+
+        Buffer.BlockCopy(_readAhead!, _readStart, buffer, offset, n);
         _readStart += n;
         return n;
     }

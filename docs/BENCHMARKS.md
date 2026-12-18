@@ -64,6 +64,21 @@ With byte arrays, each 1 MB echo allocates two 1 MB arrays, one per side, for th
 
 On a local Unix-socket transport, the same change took a 1 MB echo from about 2 ms to 1.35 ms and an 8 MB echo from 21 ms to 11–12 ms. Serializers that implement `IIpcBufferSerializer<T>`, such as the JSON and Protobuf adapters, skip the send-side array in the same way. The in-memory transport copies every write, so it doesn't show the difference.
 
+## Event fan-out and the buffered reader (after rc.2)
+
+`all --pipes` in CI (GitHub Actions `windows-latest`, 4 CPUs, default AES-GCM tags): the last run on main before the change, and the run of the change's pull request. The runners differ, so treat the request rows as a sanity check rather than a gain. The event rows moved far more than runners vary.
+
+| Benchmark | Before | After (DESIGN.md §9.4) |
+|---|---|---|
+| Events to 1 subscriber | 257,000/s | 528,000/s |
+| Events to 10 subscribers | 76,900/s (769k deliveries/s) | 134,600/s (1.35 M deliveries/s) |
+| Events to 100 subscribers | 5,700/s (571k deliveries/s) | 12,700/s (1.27 M deliveries/s) |
+| Request latency, 16 B, p50 / allocated per request | 93 µs / 5.8 KB | 50 µs / 4.7 KB |
+| Requests, 64 in flight | 181,500/s | 273,800/s |
+| Commands without ack, 256 in flight | 380,600/s | 597,100/s |
+
+On one 4-core Linux VM over Unix domain sockets, with both builds measured back to back, 100-subscriber fan-out went from 2,500–3,100 to 4,000–6,400 events/s. What each delivery allocates fell from about 1,560 to 450 bytes.
+
 ## Named pipes on Windows (1.0.0-rc.1, before the large-message work)
 
 Same runner type, HMAC on. "Before" is the same benchmark before the Phase 7 pipe fixes (no flush per frame, read-ahead buffer, write coalescing; see SECURITY.md finding 2).
@@ -100,6 +115,6 @@ Linux VM, 4 CPUs, .NET 8 Native AOT build, HMAC on (measured with rc.1).
 
 - **Requests of a few MB are fine; use streams for bulk data.** A 1 MB request takes about 1–2 ms on these machines. A stream adds flow control, resume and an end-to-end SHA-256, runs at 400–550 MB/s, and never holds a whole file in memory.
 - **Keep several sends in flight for throughput.** A send completes once its frame is written, so a loop that awaits one send at a time gets about 50–75k/s on .NET 8 (slower on .NET Framework, whose pipe async I/O costs more). Starting several sends and awaiting them together lets the session write them in one go.
-- **Fan-out costs one frame tag per subscriber,** because each session has its own key. With 100 subscribers, expect 5–8k events/s on 4 cores (0.5–0.85 M deliveries/s). Raise `IpcTopicOptions.MaxQueuedEvents` for bursty topics.
+- **Fan-out costs one frame tag per subscriber,** because each session has its own key. With 100 subscribers, expect about 10–13k events/s on 4 cores (1–1.3 M deliveries/s) over named pipes. Raise `IpcTopicOptions.MaxQueuedEvents` for bursty topics.
 - **Keep `MessageIntegrity` on `Auto`.** It picks AES-GCM where both sides can use it and HMAC otherwise (the .NET Framework build), and costs almost nothing on small messages either way.
 - **Chunk size barely matters above 64 KB.** 2 MB, the default, keeps the frame count and working set low.

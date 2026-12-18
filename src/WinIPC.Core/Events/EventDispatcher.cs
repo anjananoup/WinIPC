@@ -209,6 +209,7 @@ internal sealed class EventDispatcher
     private async Task LoopAsync()
     {
         CancellationToken token = _stop.Token;
+        SynchronizationContext? context = _options.HandlerSynchronizationContext;
         try
         {
             while (await _queue.Reader.WaitToReadAsync(token).ConfigureAwait(false))
@@ -217,10 +218,30 @@ internal sealed class EventDispatcher
                 {
                     try
                     {
-                        var context = new IpcEventContext(item.Topic, item.Sender, item.Session);
+                        var eventContext = new IpcEventContext(item.Topic, item.Sender, item.Session);
                         foreach (EventHandlerEntry entry in Snapshot(item.Topic))
                         {
-                            await RunAsync(entry, item, context, token).ConfigureAwait(false);
+                            // The loop already runs on the thread pool, so without a synchronization context the handler
+                            // is called right here: one that finishes synchronously costs no task, closure or thread hop.
+                            Task pending;
+                            try
+                            {
+                                pending = context is null
+                                    ? entry.InvokeAsync(item.Payload, item.BodyOffset, eventContext, token)
+                                    : RunOnContext(context, entry, item, eventContext, token);
+                            }
+#pragma warning disable CA1031 // Event handler failures are logged; there is nobody to report them to.
+                            catch (Exception ex) when (!(ex is OperationCanceledException && token.IsCancellationRequested))
+#pragma warning restore CA1031
+                            {
+                                LogFailure(item.Topic, ex);
+                                continue;
+                            }
+
+                            if (pending.Status != TaskStatus.RanToCompletion)
+                            {
+                                await AwaitHandlerAsync(pending, item.Topic, token).ConfigureAwait(false);
+                            }
                         }
                     }
                     finally
@@ -236,17 +257,20 @@ internal sealed class EventDispatcher
         }
     }
 
-    private async Task RunAsync(EventHandlerEntry entry, QueuedEvent item, IpcEventContext context, CancellationToken token)
+    private static Task<bool> RunOnContext(SynchronizationContext context, EventHandlerEntry entry, QueuedEvent item, IpcEventContext eventContext, CancellationToken token)
+        => HandlerInvoker.Run(
+            context,
+            async () =>
+            {
+                await entry.InvokeAsync(item.Payload, item.BodyOffset, eventContext, token).ConfigureAwait(false);
+                return true;
+            });
+
+    private async Task AwaitHandlerAsync(Task pending, string topic, CancellationToken token)
     {
         try
         {
-            await HandlerInvoker.Run(
-                _options.HandlerSynchronizationContext,
-                async () =>
-                {
-                    await entry.InvokeAsync(item.Payload, item.BodyOffset, context, token).ConfigureAwait(false);
-                    return true;
-                }).ConfigureAwait(false);
+            await pending.ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -256,9 +280,12 @@ internal sealed class EventDispatcher
         catch (Exception ex)
 #pragma warning restore CA1031
         {
-            _logger.Write(IpcLogLevel.Error, IpcEventIds.EventHandlerFailed, $"An event handler for '{item.Topic}' failed.", ex);
+            LogFailure(topic, ex);
         }
     }
+
+    private void LogFailure(string topic, Exception ex)
+        => _logger.Write(IpcLogLevel.Error, IpcEventIds.EventHandlerFailed, $"An event handler for '{topic}' failed.", ex);
 
     private sealed class QueuedEvent
     {
