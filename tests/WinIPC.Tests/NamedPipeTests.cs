@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Threading;
 using System.Threading.Tasks;
 using WinIPC.Windows;
 using Xunit;
@@ -155,12 +156,15 @@ public class NamedPipeTests
     {
         // Regression: a flush after every frame made each pipe write wait for the reader (about 16k frames/s per session).
         string name = NewPipeName();
-        using IpcHost host = new IpcHostBuilder(name).UseNamedPipes().Build();
+        var log = new TestLogger();
+
+        // Room for every command: unacknowledged commands beyond MaxQueuedCommands are dropped by design.
+        using IpcHost host = new IpcHostBuilder(name).UseNamedPipes().UseLogger(log).Configure(o => o.MaxQueuedCommands = 100_000).Build();
         int received = 0;
         var all = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         host.Commands.Handle("n", Str, (string _, IpcCommandContext _) =>
         {
-            if (System.Threading.Interlocked.Increment(ref received) == 50_000)
+            if (Interlocked.Increment(ref received) == 50_000)
             {
                 all.TrySetResult(true);
             }
@@ -186,7 +190,9 @@ public class NamedPipeTests
             }
         }
 
-        await all.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        await Task.WhenAny(all.Task, Task.Delay(TimeSpan.FromSeconds(30)));
+        Assert.False(log.Has(IpcEventIds.CommandHandlerFailed), "The host dropped commands.");
+        Assert.True(all.Task.IsCompleted, $"Only {Volatile.Read(ref received)} of 50000 commands arrived.");
         Assert.True(watch.Elapsed < TimeSpan.FromSeconds(10), $"50k commands took {watch.Elapsed}.");
     }
 
