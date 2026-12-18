@@ -107,12 +107,23 @@ public sealed class IpcHostOptions : IpcOptions
     /// <summary>The most sessions at the same time. Extra clients are rejected during the handshake. Default 256.</summary>
     public int MaxConnections { get; set; } = 256;
 
+    /// <summary>
+    /// The most connections that may be in the handshake at the same time. Extra connections are closed immediately,
+    /// so silent clients can't tie up the host. Default 32.
+    /// </summary>
+    public int MaxPendingHandshakes { get; set; } = 32;
+
     internal override void Validate()
     {
         base.Validate();
         if (MaxConnections < 1)
         {
             throw new ArgumentException("MaxConnections must be at least 1.");
+        }
+
+        if (MaxPendingHandshakes < 1)
+        {
+            throw new ArgumentException("MaxPendingHandshakes must be at least 1.");
         }
     }
 }

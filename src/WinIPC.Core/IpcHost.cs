@@ -23,6 +23,8 @@ public sealed class IpcHost : IDisposable
     private IIpcListener? _listener;
     private Task? _acceptLoop;
     private int _state; // 0 new, 1 started, 2 stopped
+    private int _pendingHandshakes;
+    private int _reservedSlots; // sessions plus connections in the handshake that will become sessions
 
     internal IpcHost(string endpoint, IIpcTransport transport, IpcHostOptions options)
     {
@@ -43,6 +45,8 @@ public sealed class IpcHost : IDisposable
 
     /// <summary>The sessions that are currently connected.</summary>
     public IReadOnlyCollection<IIpcSession> Sessions => _sessions.Values.Cast<IIpcSession>().ToList();
+
+    internal int PendingHandshakeCount => Volatile.Read(ref _pendingHandshakes);
 
     /// <summary>Whether the host is accepting clients.</summary>
     public bool IsRunning => Volatile.Read(ref _state) == 1;
@@ -149,42 +153,72 @@ public sealed class IpcHost : IDisposable
 
     private async Task RunSessionAsync(IIpcConnection connection)
     {
-        var session = new IpcSession(connection, _options, Requests, Commands);
-        string? rejectReason = null;
-        if (_sessions.Count >= _options.MaxConnections)
+        if (Interlocked.Increment(ref _pendingHandshakes) > _options.MaxPendingHandshakes)
         {
-            rejectReason = "The host has reached its connection limit.";
-            _logger.Write(IpcLogLevel.Warning, IpcEventIds.ConnectionLimitReached, $"Rejecting {connection.Peer}: {_options.MaxConnections} sessions already connected.");
+            Interlocked.Decrement(ref _pendingHandshakes);
+            _logger.Write(IpcLogLevel.Warning, IpcEventIds.ConnectionLimitReached, $"Closing {connection.Peer}: {_options.MaxPendingHandshakes} handshakes already in progress.");
+            connection.Dispose();
+            return;
         }
 
+        bool slotReserved = false;
         try
         {
-            await session.HostHandshakeAsync(rejectReason, _stopping.Token).ConfigureAwait(false);
-        }
+            var session = new IpcSession(connection, _options, Requests, Commands);
+            string? rejectReason = null;
+            if (Interlocked.Increment(ref _reservedSlots) > _options.MaxConnections)
+            {
+                Interlocked.Decrement(ref _reservedSlots);
+                rejectReason = "The host has reached its connection limit.";
+                _logger.Write(IpcLogLevel.Warning, IpcEventIds.ConnectionLimitReached, $"Rejecting {connection.Peer}: {_options.MaxConnections} sessions already connected.");
+            }
+            else
+            {
+                slotReserved = true;
+            }
+
+            try
+            {
+                await session.HostHandshakeAsync(rejectReason, _stopping.Token).ConfigureAwait(false);
+            }
 #pragma warning disable CA1031 // A failed handshake only affects this connection; it is already logged.
-        catch (Exception)
+            catch (Exception)
 #pragma warning restore CA1031
-        {
-            connection.Dispose();
-            return;
-        }
+            {
+                connection.Dispose();
+                return;
+            }
 
-        if (_stopping.IsCancellationRequested)
-        {
-            connection.Dispose();
-            return;
-        }
+            if (_stopping.IsCancellationRequested)
+            {
+                connection.Dispose();
+                return;
+            }
 
-        _sessions[session.Id] = session;
-        session.Disconnected += OnSessionDisconnected;
-        session.Start();
-        _logger.Write(IpcLogLevel.Information, IpcEventIds.PeerConnected, $"Session {session.Id}: {session.Peer} connected ('{session.PeerAppName}').");
-        Raise(PeerConnected, new IpcSessionEventArgs(session));
+            _sessions[session.Id] = session;
+            session.Disconnected += OnSessionDisconnected;
+            slotReserved = false; // released when the session disconnects
+            session.Start();
+            _logger.Write(IpcLogLevel.Information, IpcEventIds.PeerConnected, $"Session {session.Id}: {session.Peer} connected ('{session.PeerAppName}').");
+            Raise(PeerConnected, new IpcSessionEventArgs(session));
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _pendingHandshakes);
+            if (slotReserved)
+            {
+                Interlocked.Decrement(ref _reservedSlots);
+            }
+        }
     }
 
     private void OnSessionDisconnected(object? sender, IpcDisconnectedEventArgs e)
     {
-        _sessions.TryRemove(e.Session.Id, out _);
+        if (_sessions.TryRemove(e.Session.Id, out _))
+        {
+            Interlocked.Decrement(ref _reservedSlots);
+        }
+
         Raise(PeerDisconnected, e);
     }
 

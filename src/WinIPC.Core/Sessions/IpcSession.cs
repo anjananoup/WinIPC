@@ -15,7 +15,7 @@ namespace WinIPC.Sessions;
 /// Outgoing frames go through two queues: an unbounded control queue (pings, cancels, responses, acks; bounded in
 /// practice by the protocol) and a bounded queue for requests and commands sent by the app, which gives backpressure.
 /// </summary>
-#pragma warning disable CA1001 // _lifetime and _requestSlots are deliberately never disposed: late callbacks may still touch them after close.
+#pragma warning disable CA1001 // _lifetime, _requestSlots and _writeSignal are deliberately never disposed: late callbacks may still touch them after close.
 internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSender
 #pragma warning restore CA1001
 {
@@ -38,7 +38,9 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     private readonly ConcurrentDictionary<long, InboundRequest> _inbound = new();
     private readonly SemaphoreSlim _requestSlots;
     private readonly CancellationTokenSource _lifetime = new();
+    private readonly SemaphoreSlim _writeSignal = new(0, int.MaxValue);
     private readonly byte[] _headerBuffer = new byte[FrameCodec.HeaderSize];
+    private readonly int _maxQueuedControlFrames;
 
     private long _nextCorrelationId;
     private long _sendSequence;
@@ -46,6 +48,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     private long _lastReceivedMs;
     private long _lastSentMs;
     private int _peerMaxMessageSize;
+    private int _controlPending;
     private int _closed;
     private int _started;
 
@@ -70,6 +73,9 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
             SingleWriter = true,
             FullMode = BoundedChannelFullMode.Wait,
         });
+        // Control frames (pongs, results, acks) are mostly triggered by the peer. A peer that keeps sending but never
+        // reads would make this queue grow forever, so exceeding the limit closes the session.
+        _maxQueuedControlFrames = Math.Max(1024, options.MaxQueuedOutgoingFrames + options.MaxConcurrentRequests);
         Id = Interlocked.Increment(ref s_nextId);
         Peer = connection.Peer;
     }
@@ -219,7 +225,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         if (Volatile.Read(ref _started) == 1)
         {
             var goodbye = new OutgoingFrame(FrameKind.Goodbye, trackWrite: true);
-            if (_controlQueue.Writer.TryWrite(goodbye))
+            if (EnqueueControl(goodbye))
             {
                 await Task.WhenAny(goodbye.Written!.Task, Task.Delay(1000)).ConfigureAwait(false);
             }
@@ -343,7 +349,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         switch (frame.Kind)
         {
             case FrameKind.Ping:
-                _controlQueue.Writer.TryWrite(new OutgoingFrame(FrameKind.Pong));
+                EnqueueControl(new OutgoingFrame(FrameKind.Pong));
                 return null;
 
             case FrameKind.Pong:
@@ -396,25 +402,27 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         }
     }
 
+    /// <summary>
+    /// Writes queued frames, control frames first. Every queued frame releases <see cref="_writeSignal"/> once,
+    /// so each wake-up has exactly one frame to write and no waiter tasks are allocated.
+    /// </summary>
     private async Task WriteLoopAsync()
     {
         try
         {
             while (true)
             {
-                if (_controlQueue.Reader.TryRead(out OutgoingFrame? frame) || _normalQueue.Reader.TryRead(out frame))
+                await _writeSignal.WaitAsync(_lifetime.Token).ConfigureAwait(false);
+                if (_controlQueue.Reader.TryRead(out OutgoingFrame? frame))
                 {
-                    await WriteFrameAsync(frame).ConfigureAwait(false);
+                    Interlocked.Decrement(ref _controlPending);
+                }
+                else if (!_normalQueue.Reader.TryRead(out frame))
+                {
                     continue;
                 }
 
-                Task<bool> control = _controlQueue.Reader.WaitToReadAsync(_lifetime.Token).AsTask();
-                Task<bool> normal = _normalQueue.Reader.WaitToReadAsync(_lifetime.Token).AsTask();
-                await Task.WhenAny(control, normal).ConfigureAwait(false);
-                if (_lifetime.IsCancellationRequested || (IsCompletedFalse(control) && IsCompletedFalse(normal)))
-                {
-                    break;
-                }
+                await WriteFrameAsync(frame).ConfigureAwait(false);
             }
         }
         catch (Exception ex) when (Volatile.Read(ref _closed) == 1)
@@ -434,8 +442,6 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                 left.Written?.TrySetResult(false);
             }
         }
-
-        static bool IsCompletedFalse(Task<bool> task) => task.Status == TaskStatus.RanToCompletion && !task.Result;
     }
 
     private async Task WriteFrameAsync(OutgoingFrame frame)
@@ -523,7 +529,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
 
                 if (now - Volatile.Read(ref _lastSentMs) >= intervalMs)
                 {
-                    _controlQueue.Writer.TryWrite(new OutgoingFrame(FrameKind.Ping));
+                    EnqueueControl(new OutgoingFrame(FrameKind.Ping));
                 }
             }
         }
@@ -655,13 +661,35 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     }
 
     private void SendResult(FrameKind kind, long correlationId, byte[] payload)
-        => _controlQueue.Writer.TryWrite(new OutgoingFrame(kind, correlationId, payload));
+        => EnqueueControl(new OutgoingFrame(kind, correlationId, payload));
+
+    /// <summary>Queues a control frame. Closes the session if the peer has stopped reading and the queue is full.</summary>
+    private bool EnqueueControl(OutgoingFrame frame)
+    {
+        if (Interlocked.Increment(ref _controlPending) > _maxQueuedControlFrames)
+        {
+            Interlocked.Decrement(ref _controlPending);
+            var ex = new IpcProtocolViolationException($"{Peer} is not reading: more than {_maxQueuedControlFrames} outgoing control frames are queued.");
+            _logger.Write(IpcLogLevel.Warning, ex.EventId, ex.Message);
+            Close(IpcDisconnectReason.ProtocolViolation, ex);
+            return false;
+        }
+
+        if (!_controlQueue.Writer.TryWrite(frame))
+        {
+            Interlocked.Decrement(ref _controlPending);
+            return false;
+        }
+
+        _writeSignal.Release();
+        return true;
+    }
 
     private async Task TrySendProtocolErrorAsync(string message)
     {
         var frame = new OutgoingFrame(FrameKind.ProtocolError, trackWrite: true);
         _ = message; // The reason stays in our log; the peer only learns that it broke the protocol.
-        if (_controlQueue.Writer.TryWrite(frame))
+        if (EnqueueControl(frame))
         {
             await Task.WhenAny(frame.Written!.Task, Task.Delay(200)).ConfigureAwait(false);
         }
@@ -827,7 +855,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     {
         if (kind == FrameKind.Request)
         {
-            _controlQueue.Writer.TryWrite(new OutgoingFrame(FrameKind.Cancel, id));
+            EnqueueControl(new OutgoingFrame(FrameKind.Cancel, id));
         }
     }
 
@@ -836,6 +864,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         try
         {
             await _normalQueue.Writer.WriteAsync(frame, cancellationToken).ConfigureAwait(false);
+            _writeSignal.Release();
             return true;
         }
         catch (ChannelClosedException)
