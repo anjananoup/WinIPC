@@ -107,22 +107,30 @@ internal static class HandshakeCrypto
 internal sealed class FrameMac : IDisposable
 {
     public const int TagSize = 16;
+    private const int HashSize = 32;
 
-    private readonly HMACSHA256 _send;
-    private readonly HMACSHA256 _receive;
+    // IncrementalHash keeps the keyed state between frames, so a frame costs no key setup and (on .NET 8) no allocation.
+    private readonly IncrementalHash _send;
+    private readonly IncrementalHash _receive;
 
     public FrameMac(byte[] sendKey, byte[] receiveKey)
     {
-        _send = new HMACSHA256(sendKey);
-        _receive = new HMACSHA256(receiveKey);
+        _send = IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, sendKey);
+        _receive = IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, receiveKey);
     }
 
     /// <summary>Writes the tag of buffer[0..length) into buffer[length..length+16).</summary>
     public void Sign(byte[] buffer, int length)
     {
-        _send.Initialize();
-        byte[] tag = _send.ComputeHash(buffer, 0, length);
-        Buffer.BlockCopy(tag, 0, buffer, length, TagSize);
+        _send.AppendData(buffer, 0, length);
+#if NET
+        Span<byte> hash = stackalloc byte[HashSize];
+        _send.TryGetHashAndReset(hash, out _);
+        hash.Slice(0, TagSize).CopyTo(buffer.AsSpan(length));
+#else
+        byte[] hash = _send.GetHashAndReset();
+        Buffer.BlockCopy(hash, 0, buffer, length, TagSize);
+#endif
     }
 
     public bool Verify(byte[] header, byte[] action, byte[] payload, byte[] tag) => Verify(header, action, payload, payload.Length, tag);
@@ -130,13 +138,15 @@ internal sealed class FrameMac : IDisposable
     /// <summary>Checks a frame whose payload is the first <paramref name="payloadLength"/> bytes of <paramref name="payload"/>.</summary>
     public bool Verify(byte[] header, byte[] action, byte[] payload, int payloadLength, byte[] tag)
     {
-        _receive.Initialize();
-        _receive.TransformBlock(header, 0, header.Length, null, 0);
-        _receive.TransformBlock(action, 0, action.Length, null, 0);
-        _receive.TransformBlock(payload, 0, payloadLength, null, 0);
-        _receive.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
-        byte[] expected = _receive.Hash!;
-
+        _receive.AppendData(header, 0, header.Length);
+        _receive.AppendData(action, 0, action.Length);
+        _receive.AppendData(payload, 0, payloadLength);
+#if NET
+        Span<byte> expected = stackalloc byte[HashSize];
+        _receive.TryGetHashAndReset(expected, out _);
+        return CryptographicOperations.FixedTimeEquals(expected.Slice(0, TagSize), tag.AsSpan(0, TagSize));
+#else
+        byte[] expected = _receive.GetHashAndReset();
         int diff = 0;
         for (int i = 0; i < TagSize; i++)
         {
@@ -144,6 +154,7 @@ internal sealed class FrameMac : IDisposable
         }
 
         return diff == 0;
+#endif
     }
 
     public void Dispose()

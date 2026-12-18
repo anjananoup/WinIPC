@@ -30,7 +30,7 @@ dotnet_diagnostic.CA2007.severity = warning
 dotnet_diagnostic.CA2007.severity = none
 dotnet_diagnostic.CA1707.severity = none
 
-[samples/**.cs]
+[{samples,benchmarks}/**.cs]
 dotnet_diagnostic.CA2007.severity = none
 
 [src/**.cs]

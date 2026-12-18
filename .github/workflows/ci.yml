@@ -44,6 +44,9 @@ jobs:
           if (-not ($output -match 'command acknowledged: Success')) { throw "The command was not acknowledged." }
           if (-not ($output -match '\[client\] sum: 10')) { throw "The JSON request did not round-trip." }
 
+      - name: Benchmarks over named pipes (indicative; shared CI runner)
+        run: dotnet run --project benchmarks/WinIPC.Benchmarks -c Release --no-build -- all --pipes --size 1GB
+
       - name: Pack
         run: dotnet pack WinIPC.sln -c Release --no-build -o artifacts/packages
 
