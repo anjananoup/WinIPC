@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Text;
+using System.Threading;
 
 namespace WinIPC.Protocol;
 
@@ -34,7 +35,13 @@ internal static class EventCodec
     }
 
     /// <summary>Splits an event payload into sender and body. Returns the offset where the body starts.</summary>
-    public static IpcEventSender Decode(byte[] payload, out int bodyOffset)
+    /// <param name="payload">The event frame's payload.</param>
+    /// <param name="bodyOffset">Where the body starts.</param>
+    /// <param name="cache">
+    /// The last sender decoded on this connection, or null. A publisher usually sends many events in a row, so its
+    /// sender bytes repeat; they are then compared, not decoded again.
+    /// </param>
+    public static IpcEventSender Decode(byte[] payload, out int bodyOffset, EventSenderCache? cache = null)
     {
         try
         {
@@ -44,23 +51,35 @@ internal static class EventCodec
                 throw new IpcProtocolViolationException("Malformed event sender.");
             }
 
-            bool isHost = span[0] == 1;
-            long sessionId = BinaryPrimitives.ReadInt64LittleEndian(span.Slice(1));
-            int pid = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(9));
-            int offset = 13;
-            int pfnLength = span[offset++];
-            string? pfn = pfnLength == 0 ? null : StrictUtf8.GetString(payload, offset, pfnLength);
-            offset += pfnLength;
-            int appLength = span[offset++];
-            string app = StrictUtf8.GetString(payload, offset, appLength);
-            offset += appLength;
-            if (offset > payload.Length)
+            int pfnLength = span[13];
+            int appLengthAt = 14 + pfnLength;
+            int appLength = span[appLengthAt];
+            int end = appLengthAt + 1 + appLength;
+            if (end > payload.Length)
             {
                 throw new IpcProtocolViolationException("Malformed event sender.");
             }
 
-            bodyOffset = offset;
-            return new IpcEventSender(isHost, sessionId, pid < 0 ? null : pid, pfn, app);
+            bodyOffset = end;
+            ReadOnlySpan<byte> raw = span.Slice(0, end);
+            EventSenderCache.Entry? last = cache?.Last;
+            if (last is not null && raw.SequenceEqual(last.Raw))
+            {
+                return last.Sender;
+            }
+
+            bool isHost = span[0] == 1;
+            long sessionId = BinaryPrimitives.ReadInt64LittleEndian(span.Slice(1));
+            int pid = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(9));
+            string? pfn = pfnLength == 0 ? null : StrictUtf8.GetString(payload, 14, pfnLength);
+            string app = StrictUtf8.GetString(payload, appLengthAt + 1, appLength);
+            var sender = new IpcEventSender(isHost, sessionId, pid < 0 ? null : pid, pfn, app);
+            if (cache is not null)
+            {
+                cache.Last = new EventSenderCache.Entry(raw.ToArray(), sender);
+            }
+
+            return sender;
         }
         catch (Exception ex) when (ex is ArgumentException or IndexOutOfRangeException)
         {
@@ -77,5 +96,30 @@ internal static class EventCodec
 
         string text = value!.Length > MaxTextBytes / 4 ? value.Substring(0, MaxTextBytes / 4) : value;
         return Encoding.UTF8.GetBytes(text);
+    }
+}
+
+/// <summary>The last event sender decoded on a connection, with its encoded bytes. Safe to share between threads.</summary>
+internal sealed class EventSenderCache
+{
+    private Entry? _last;
+
+    public Entry? Last
+    {
+        get => Volatile.Read(ref _last);
+        set => Volatile.Write(ref _last, value);
+    }
+
+    internal sealed class Entry
+    {
+        public Entry(byte[] raw, IpcEventSender sender)
+        {
+            Raw = raw;
+            Sender = sender;
+        }
+
+        public byte[] Raw { get; }
+
+        public IpcEventSender Sender { get; }
     }
 }

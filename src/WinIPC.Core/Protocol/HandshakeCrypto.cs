@@ -171,13 +171,16 @@ internal abstract class FrameMac : IDisposable
     public bool Verify(byte[] header, byte[] action, byte[] payload, byte[] tag) => Verify(header, action, payload, payload.Length, tag);
 
     /// <summary>Checks a frame whose payload is the first <paramref name="payloadLength"/> bytes of <paramref name="payload"/>.</summary>
-    public abstract bool Verify(byte[] header, byte[] action, byte[] payload, int payloadLength, byte[] tag);
+    public abstract bool Verify(byte[] header, byte[] action, byte[] payload, int payloadLength, ReadOnlySpan<byte> tag);
+
+    /// <summary>Checks the frame at buffer[offset..offset+length) against the 16-byte tag that follows it.</summary>
+    public abstract bool VerifyContiguous(byte[] buffer, int offset, int length);
 
     /// <summary>Adds part of an incoming frame as it arrives. Call <see cref="FinishReceive"/> after the last part. Needs <see cref="Incremental"/>.</summary>
     public virtual void AppendReceive(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 
     /// <summary>Checks <paramref name="tag"/> against everything appended since the last frame.</summary>
-    public virtual bool FinishReceive(byte[] tag) => throw new NotSupportedException();
+    public virtual bool FinishReceive(ReadOnlySpan<byte> tag) => throw new NotSupportedException();
 
     public abstract void Dispose();
 
@@ -255,7 +258,7 @@ internal sealed class HmacFrameMac : FrameMac
 #endif
     }
 
-    public override bool Verify(byte[] header, byte[] action, byte[] payload, int payloadLength, byte[] tag)
+    public override bool Verify(byte[] header, byte[] action, byte[] payload, int payloadLength, ReadOnlySpan<byte> tag)
     {
         _receive.AppendData(header, 0, header.Length);
         _receive.AppendData(action, 0, action.Length);
@@ -263,9 +266,15 @@ internal sealed class HmacFrameMac : FrameMac
         return FinishReceive(tag);
     }
 
+    public override bool VerifyContiguous(byte[] buffer, int offset, int length)
+    {
+        _receive.AppendData(buffer, offset, length);
+        return FinishReceive(buffer.AsSpan(offset + length, TagSize));
+    }
+
     public override void AppendReceive(byte[] buffer, int offset, int count) => _receive.AppendData(buffer, offset, count);
 
-    public override bool FinishReceive(byte[] tag)
+    public override bool FinishReceive(ReadOnlySpan<byte> tag)
     {
 #if NET
         Span<byte> expected = stackalloc byte[HashSize];
@@ -331,7 +340,20 @@ internal sealed class GcmFrameMac : FrameMac
         _send.Encrypt(nonce, head, discarded.Slice(0, head.Length), tag, rest);
     }
 
-    public override bool Verify(byte[] header, byte[] action, byte[] payload, int payloadLength, byte[] tag)
+    public override bool VerifyContiguous(byte[] buffer, int offset, int length)
+    {
+        int headLength = HeadLength(buffer.AsSpan(offset, FrameCodec.HeaderSize), length - FrameCodec.HeaderSize);
+        ReadOnlySpan<byte> frame = buffer.AsSpan(offset, length);
+        ReadOnlySpan<byte> head = frame.Slice(0, headLength);
+        Span<byte> nonce = stackalloc byte[NonceSize];
+        Nonce(head, nonce);
+        Span<byte> discarded = stackalloc byte[MaxHeadLength];
+        Span<byte> expected = stackalloc byte[TagSize];
+        _receive.Encrypt(nonce, head, discarded.Slice(0, headLength), expected, frame.Slice(headLength));
+        return TagsEqual(expected, buffer.AsSpan(offset + length, TagSize));
+    }
+
+    public override bool Verify(byte[] header, byte[] action, byte[] payload, int payloadLength, ReadOnlySpan<byte> tag)
     {
         Span<byte> head = stackalloc byte[MaxHeadLength];
         int first = payloadLength > 0 ? 1 : 0;

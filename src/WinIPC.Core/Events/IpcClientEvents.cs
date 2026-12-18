@@ -19,6 +19,7 @@ public sealed class IpcClientEvents : IIpcEventEndpoint
     private readonly IIpcLogger _logger;
     private readonly EventDispatcher _dispatcher;
     private readonly object _lock = new();
+    private readonly EventSenderCache _senders = new();
 
     // Topic → the Subscribe exchange with the current session (pending or done). Missing: not subscribed on the host.
     private readonly Dictionary<string, Task<IpcResult>> _remote = new(StringComparer.Ordinal);
@@ -227,7 +228,7 @@ public sealed class IpcClientEvents : IIpcEventEndpoint
 
     void IIpcEventEndpoint.OnEvent(IpcSession session, Frame frame)
     {
-        IpcEventSender sender = EventCodec.Decode(frame.Payload, out int bodyOffset);
+        IpcEventSender sender = EventCodec.Decode(frame.Payload, out int bodyOffset, _senders);
         _dispatcher.Post(frame.Action, sender, frame.Payload, bodyOffset, session);
     }
 

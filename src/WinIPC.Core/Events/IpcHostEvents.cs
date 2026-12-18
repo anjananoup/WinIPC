@@ -147,6 +147,9 @@ public sealed class IpcHostEvents : IIpcEventEndpoint
     private int FanOut(TopicState state, IpcEventSender sender, byte[] body, IpcSession? publisher)
     {
         byte[] payload = EventCodec.Encode(sender, body);
+
+        // One frame for every subscriber: it is immutable, and each session writes it with its own sequence number and tag.
+        var frame = new OutgoingFrame(FrameKind.Event, 0, payload, state.Action);
         int delivered = 0;
 
         // The lock keeps the sticky event and live events in order for a client that subscribes right now.
@@ -154,13 +157,13 @@ public sealed class IpcHostEvents : IIpcEventEndpoint
         {
             if (state.Options.Sticky)
             {
-                state.StickyPayload = payload;
+                state.StickyFrame = frame;
                 state.StickyBodyLength = body.Length;
             }
 
             foreach (IpcSession session in state.Subscribers.Values)
             {
-                if (Deliver(state, session, payload, body.Length))
+                if (Deliver(state, session, frame, body.Length))
                 {
                     delivered++;
                 }
@@ -171,7 +174,7 @@ public sealed class IpcHostEvents : IIpcEventEndpoint
         return delivered;
     }
 
-    private bool Deliver(TopicState state, IpcSession session, byte[] payload, int bodyLength)
+    private bool Deliver(TopicState state, IpcSession session, OutgoingFrame frame, int bodyLength)
     {
         if (!session.IsConnected)
         {
@@ -194,7 +197,7 @@ public sealed class IpcHostEvents : IIpcEventEndpoint
             return false;
         }
 
-        return session.EnqueueEvent(state.Name, state.Action, payload, state.Options.MaxQueuedEvents, state.Options.SlowConsumer);
+        return session.EnqueueEvent(state.Name, frame, state.Options.MaxQueuedEvents, state.Options.SlowConsumer);
     }
 
     private static bool Allows(IpcTopicAccess access, string? permission, IpcSession session) => access switch
@@ -249,7 +252,7 @@ public sealed class IpcHostEvents : IIpcEventEndpoint
         {
             state.Subscribers[session.Id] = session;
             session.SendResult(FrameKind.SubscribeAck, frame.CorrelationId, ResultCodec.EncodeSuccess(Array.Empty<byte>()));
-            if (state.StickyPayload is byte[] sticky)
+            if (state.StickyFrame is OutgoingFrame sticky)
             {
                 Deliver(state, session, sticky, state.StickyBodyLength);
             }
@@ -350,7 +353,7 @@ public sealed class IpcHostEvents : IIpcEventEndpoint
 
         public ConcurrentDictionary<long, IpcSession> Subscribers { get; } = new();
 
-        public byte[]? StickyPayload { get; set; }
+        public OutgoingFrame? StickyFrame { get; set; }
 
         public int StickyBodyLength { get; set; }
     }

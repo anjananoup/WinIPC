@@ -47,7 +47,9 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     private readonly SemaphoreSlim _requestSlots;
     private readonly CancellationTokenSource _lifetime = new();
     private readonly SemaphoreSlim _writeSignal = new(0, int.MaxValue);
-    private readonly byte[] _headerBuffer = new byte[FrameCodec.HeaderSize];
+    // Created on the first read, used by one reader at a time (the handshake, then the read loop), and given back to the
+    // pool when the read loop ends.
+    private FrameReader? _reader;
     private readonly int _maxQueuedControlFrames;
 
     private IpcPeerCheck? _check;
@@ -502,9 +504,11 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         _logger.Write(IpcLogLevel.Debug, IpcEventIds.PeerIdentityResolved, $"Peer identity for {basic.Description}: {identity}.");
     }
 
+    private FrameReader Reader => _reader ??= new FrameReader(_stream);
+
     private async Task<Frame> ReadHandshakeFrameAsync(FrameKind expected, CancellationToken cancellationToken)
     {
-        Frame? frame = await FrameCodec.ReadAsync(_stream, _headerBuffer, Handshake.MaxPayload, cancellationToken).ConfigureAwait(false)
+        Frame? frame = await Reader.ReadAsync(Handshake.MaxPayload, null, null, cancellationToken).ConfigureAwait(false)
             ?? throw new IpcHandshakeException("The peer closed the connection during the handshake.");
         return CheckHandshakeFrame(frame, expected);
     }
@@ -631,14 +635,28 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
 
     private async Task ReadLoopAsync()
     {
+        try
+        {
+            await ReadFramesAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            // Nothing reads after the loop, so the read buffer can go back to the pool.
+            _reader?.Dispose();
+        }
+    }
+
+    private async Task ReadFramesAsync()
+    {
         IpcDisconnectReason reason = IpcDisconnectReason.RemoteClose;
         Exception? error = null;
         try
         {
             int maxPayload = _options.MaxMessageSize + ResultOverhead;
+            FrameReader reader = Reader;
             while (true)
             {
-                Frame? frame = await FrameCodec.ReadSharedPooledAsync(_stream, _headerBuffer, maxPayload, PoolInbound, _mac, _lifetime.Token).ConfigureAwait(false);
+                Frame? frame = await reader.ReadAsync(maxPayload, PoolInbound, _mac, _lifetime.Token).ConfigureAwait(false);
                 if (frame is null)
                 {
                     break;
@@ -1599,14 +1617,18 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     /// Host side: queues an event for this peer, applying the topic's limit and slow-consumer policy. Never blocks.
     /// Returns false when the event was dropped or the session is closed.
     /// </summary>
-    internal bool EnqueueEvent(string topic, byte[] actionBytes, byte[] payload, int limit, IpcSlowConsumerPolicy policy)
+    /// <remarks>
+    /// <paramref name="frame"/> may be queued on many sessions at once: an event frame has no lease to release and no
+    /// write to report, and the write loop only reads it.
+    /// </remarks>
+    internal bool EnqueueEvent(string topic, OutgoingFrame frame, int limit, IpcSlowConsumerPolicy policy)
     {
         if (Volatile.Read(ref _closed) == 1)
         {
             return false;
         }
 
-        EventEnqueueResult result = _eventOutbox.Enqueue(topic, new OutgoingFrame(FrameKind.Event, 0, payload, actionBytes), limit, policy);
+        EventEnqueueResult result = _eventOutbox.Enqueue(topic, frame, limit, policy);
         switch (result)
         {
             case EventEnqueueResult.Queued:
