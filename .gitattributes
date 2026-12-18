@@ -1,0 +1,5 @@
+# LF everywhere, so a checkout on Windows compiles the same bytes as one on Linux (docs/VERIFYING.md).
+* text=auto eol=lf
+*.sln -text
+*.png binary
+*.snk binary
