@@ -34,12 +34,8 @@ Console.WriteLine("|---|---|---|---|---|---|---|");
 var subjects = new List<ISubject>();
 if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
 {
-    // Diagnostic order: each variant twice, interleaved, to separate warm-up effects from real differences.
-    subjects.Add(new WinIpcSubject(IpcMessageIntegrity.None));
-    subjects.Add(new WinIpcSubject(IpcMessageIntegrity.Hmac));
     subjects.Add(new WinIpcSubject(IpcMessageIntegrity.Auto));
     subjects.Add(new WinIpcSubject(IpcMessageIntegrity.Hmac));
-    subjects.Add(new WinIpcSubject(IpcMessageIntegrity.Auto));
     subjects.Add(new WinIpcSubject(IpcMessageIntegrity.None));
 }
 
@@ -48,6 +44,21 @@ subjects.Add(new HPipesSubject());
 subjects.Add(new StreamJsonRpcSubject());
 subjects.Add(new GrpcNamedPipesSubject());
 subjects.Add(new ServiceWireSubject());
+
+// An unreported warm-up run first. Whatever runs first in a process is slower (JIT, thread pool growth), and in an
+// interleaved run that effect was larger than the differences being measured.
+if (only is null)
+{
+    await using ISubject warmUp = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? new WinIpcSubject(IpcMessageIntegrity.Hmac) : new RawPipeSubject();
+    await warmUp.StartAsync("cmp-warmup-" + Guid.NewGuid().ToString("N")[..8]);
+    await Latency(warmUp, 1024, 5000);
+    await Latency(warmUp, 64 * 1024, 1000);
+    await Latency(warmUp, 1024 * 1024, 100);
+    if (warmUp.SupportsConcurrency)
+    {
+        await Throughput(warmUp);
+    }
+}
 
 foreach (ISubject subject in subjects.Where(s => only is null || s.Name.Contains(only, StringComparison.OrdinalIgnoreCase)))
 {
