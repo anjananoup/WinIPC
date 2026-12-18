@@ -1,8 +1,13 @@
-# WinIPC: Design (rev 3)
+# WinIPC: Design (rev 4)
 
 WinIPC is a Windows inter-process communication library for **.NET Standard 2.0** (with a **net8.0** target for AOT analyzers).
 One library supports both the **Host** and the **Client** role, with four separate message types: **Event** (broadcast), **Request** (await a response with a timeout), **Command** (one-way) and **Stream** (file transfer).
 It is designed to feel like Android Intents and Binder, and the library user controls the security.
+
+### Changes since rev 3
+- **v1 scope trimmed** (§0). The action registry, activation, secure handle passing, broker mode, the source generator and AES-GCM encryption move to v2.
+- **Frame format aligned with the implementation** (§10). The action name is sent inline instead of being interned.
+- **Roadmap rewritten** as v1 milestones plus a v2 list (§13).
 
 ### Changes since rev 2
 - **Removed shared memory** for large payloads. Large data goes over the pipe as chunked streams, and apps that really need shared memory can use secure handle passing (§9).
@@ -11,6 +16,26 @@ It is designed to feel like Android Intents and Binder, and the library user con
 - **The caller sets security.** The default is `NamedPipeDefault` plus a small baseline that is always on (§4).
 - **The library handles file transfer completely.** The sender gives the file name. The receiver picks the name and location, and never sees chunks (§8).
 - Added a **comparison with existing NuGet libraries** (§12).
+
+---
+
+## 0. v1 scope
+
+v1 ships only what is needed for secure, AOT-safe IPC between Windows apps. Everything else waits for v2, so that v1 can be finished, reviewed and benchmarked.
+
+| In v1 | Moved to v2 |
+|---|---|
+| Named pipe transport plus in-memory transport (for tests) | Action registry and implicit routing |
+| Four message types: Event, Request, Command, Stream (with file transfer) | Activation (URI, registered exe, `IActivator`) |
+| Security settings, presets and baseline protections (§4) | Secure handle passing |
+| `PeerIdentity`, allowed-app rules, client checks of the host (§5.1–5.2) | Broker mode (broadcast without a dedicated host) |
+| Handshake modes `OsIdentity`, `ParentChild`, `PreSharedKey`, `Custom` | Handshake mode `PinnedHostKey` |
+| Per-frame HMAC, sequence numbers, process liveness check, sender stamping (§5.3) | `HmacAndEncrypt` (AES-GCM) |
+| Permissions per action, topic and stream | Client process hardening helper |
+| Logging (`IIpcLogger`), audit sink, lifecycle events, rate limits, configuration validation | Source generator for typed handlers and clients |
+| Serializer adapters: System.Text.Json source-gen and Protobuf | MessagePack adapter, metrics and tracing hooks, batch file transfer |
+
+**Release gates for 1.0:** fuzzing of the frame parser, handshake and stream protocol; an independent security review; published benchmarks against H.Pipes and GrpcDotNetNamedPipes; a published wire protocol spec.
 
 ---
 
@@ -321,19 +346,19 @@ completed: file =>   // ReceivedFile { Path, Size, Sha256, Sender, Duration }
 
 | # | Feature | Why |
 |---|---|---|
-| 1 | **Action registry and implicit routing** | Like Android's implicit intents: apps register which actions they handle, and a client sends to an action without knowing the host |
-| 2 | **Activation** | Start the target through URI protocol activation, a registered exe or a custom `IActivator`, and queue messages until it connects |
-| 3 | **Secure handle passing** | Send file, event or shared-memory handles with `DuplicateHandle` into a verified peer. This covers rare zero-copy needs without a shared-memory transport. |
+| 1 | **Action registry and implicit routing** *(v2)* | Like Android's implicit intents: apps register which actions they handle, and a client sends to an action without knowing the host |
+| 2 | **Activation** *(v2)* | Start the target through URI protocol activation, a registered exe or a custom `IActivator`, and queue messages until it connects |
+| 3 | **Secure handle passing** *(v2)* | Send file, event or shared-memory handles with `DuplicateHandle` into a verified peer. This covers rare zero-copy needs without a shared-memory transport. |
 | 4 | **Peer validation hooks** | `OnPeerConnecting(PeerIdentity) → Accept/Reject` |
 | 5 | **Security audit sink** | `ISecurityAuditSink`, kept apart from debug logging |
 | 6 | **Logging** | `IIpcLogger` with event IDs and payload redaction by default, plus an MEL adapter |
-| 7 | **Metrics and tracing hooks** | `IIpcMetrics` callbacks and a W3C `traceparent` in the frame header |
+| 7 | **Metrics and tracing hooks** *(v2)* | `IIpcMetrics` callbacks and a W3C `traceparent` in the frame header |
 | 8 | **Quotas and rate limits** | Per identity, per message type |
 | 9 | **Lifecycle events** | PeerConnected, PeerDisconnected, PeerRevoked, HostRestarted (each host start gets an epoch) |
 | 10 | **Threading control** | Handlers can run on the UI `SynchronizationContext` or the thread pool, with configurable concurrency |
 | 11 | **Contract versioning** | Protocol version, capability flags and a version per action |
 | 12 | **In-memory transport** | Unit testing and samples |
-| 13 | **Broker mode** | A system-wide bus with no dedicated host: a named mutex elects a broker, and another process takes over if it fails |
+| 13 | **Broker mode** *(v2)* | A system-wide bus with no dedicated host: a named mutex elects a broker, and another process takes over if it fails |
 | 14 | **Configuration validation** | `Build()` reports contradictory or likely-wrong settings |
 
 ### 9.1 Logging interface
@@ -350,17 +375,24 @@ The default is `NullIpcLogger`, so there's no dependency. Payload contents are n
 
 ## 10. Frame format (v1)
 
-| Field | Bytes | Notes |
-|---|---|---|
-| Magic `WI` + Version | 2 + 1 | |
-| Kind | 1 | Control: Hello, HelloAck, Auth, Ping, Pong, Ack, Cancel, Goodbye, Error. Event: Publish, Subscribe, Unsubscribe. Request: Request, Response. Command: Command. Stream: StreamOpen, StreamAccept, StreamReject, Chunk, StreamAck, StreamEnd, StreamResult, StreamCancel. |
-| Flags | 2 | Compressed, Final, Encrypted, AckRequired |
-| Sequence | 8 | Per direction, monotonic |
-| CorrelationId / StreamId | 8 | |
-| ActionId / TopicId | 4 | Interned during the handshake |
-| Deadline / TTL | 4 + 2 | |
-| PayloadLength | 4 | Checked against the limit for that message type **before** allocation |
-| MAC | 16 | Present when `MessageIntegrity` is not `None` |
+The pipe runs in byte mode. Every frame is a fixed 32-byte header, then the action name, then the payload, then the MAC. All integers are little-endian.
+
+| Offset | Field | Bytes | Notes |
+|---|---|---|---|
+| 0 | Magic `WI` | 2 | |
+| 2 | Version | 1 | Currently 1 |
+| 3 | Kind | 1 | Control: Hello, HelloAck, Ping, Pong, Cancel, Goodbye, ProtocolError. Request: Request, Response. Command: Command, CommandAck. Event and Stream kinds are reserved. |
+| 4 | Flags | 2 | AckRequired, Final, Compressed (reserved), Encrypted (reserved) |
+| 6 | ActionLength | 2 | UTF-8 byte length of the action or topic name, at most 256 |
+| 8 | Sequence | 8 | Per direction, starts at 1, must increase by exactly 1 |
+| 16 | CorrelationId / StreamId | 8 | |
+| 24 | Timeout | 4 | Remaining time in milliseconds for requests (0 = none). Relative, so clock differences don't matter. |
+| 28 | PayloadLength | 4 | Checked against the limit **before** allocation |
+| 32 | Action name | ActionLength | |
+| … | Payload | PayloadLength | |
+| … | MAC | 16 | Present only when `MessageIntegrity` is not `None` (Phase 3) |
+
+A Response payload starts with a 1-byte status (Success, Error, NotFound, Denied, Timeout, Cancelled, Busy). For an error, the status is followed by a 4-byte error code and a UTF-8 message.
 
 ---
 
@@ -407,14 +439,18 @@ await client.ConnectAsync(ct);
 
 ## 13. Roadmap
 
+### v1
+
 | Phase | Scope | Exit criteria |
 |---|---|---|
 | 0 | Repo scaffold, CI (build, test, AOT publish), analyzers, coding rules | Green CI on windows-latest |
 | 1 | Abstractions, framing, in-memory and named-pipe transports, **Request** and **Command**, logging, baseline protections | Round-trip and timeout tests; net48 and net8 AOT samples work |
 | 2 | Security configuration: PipeAccess modes, presets, agreement step, `PeerIdentity` collection | Remote, cross-user, Low-IL and squatting tests behave as configured |
-| 3 | Allowed-app rules, handshake modes, session key, per-frame HMAC, process liveness check, sender stamping | Handle-theft and replay tests are detected |
-| 4 | **Event** type: broadcast hub, permissions, sticky values, slow-consumer policy, rate limits, revocation | 100 clients × 10k events/s with no leaks |
+| 3 | Allowed-app rules, handshake modes, session key, per-frame HMAC, process liveness check, sender stamping, permissions | Handle-theft and replay tests are detected |
+| 4 | **Event** type: broadcast hub, sticky values, slow-consumer policy, rate limits, revocation | 100 clients × 10k events/s with no leaks |
 | 5 | **Stream** type: stream connection, 2 MB chunks, buffer pool, flow control, resume, file transfer API | 10 GB transfer; resume after a killed connection; path traversal tests |
-| 6 | Serializer adapters, source generator, MEL adapter | Zero trim and AOT warnings |
-| 7 | Handle passing, action registry and activation, broker mode | Samples for each |
-| 8 | Hardening: fuzzing, benchmarks, security review, docs | 1.0 |
+| 6 | System.Text.Json and Protobuf serializer adapters, MEL adapter | Zero trim and AOT warnings |
+| 7 | Hardening: fuzzing, benchmarks, wire protocol spec, security review, docs | 1.0 |
+
+### v2 (after 1.0)
+Action registry and implicit routing, activation, secure handle passing, broker mode, `PinnedHostKey` handshake, AES-GCM encryption, client process hardening, source generator, MessagePack adapter, metrics and tracing hooks, batch file transfer.
