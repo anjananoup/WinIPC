@@ -12,8 +12,8 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the full design.
 
 ## Status
 
-Alpha. **Phase 1 is done**: framing, sessions, Request and Command, keep-alive, logging, the in-memory transport and the named pipe transport with baseline protections.
-Security settings, allowlists, Events and Streams arrive in Phases 2–5 (see the roadmap in the design doc).
+Alpha. **Phases 1–2 are done**: framing, sessions, Request and Command, keep-alive, logging, the in-memory transport, the named pipe transport with baseline protections, pipe permissions (`PipeAccess`) and OS-verified peer identity (`PeerIdentity`).
+Allowlists, message authentication, Events and Streams arrive in Phases 3–5 (see the roadmap in the design doc).
 
 | Package | Contents |
 |---|---|

@@ -82,7 +82,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
 
     public long Id { get; }
 
-    public IpcPeerInfo Peer { get; }
+    public IpcPeerInfo Peer { get; private set; }
 
     public string PeerAppName { get; private set; } = string.Empty;
 
@@ -99,6 +99,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     /// <summary>Client side: sends Hello and waits for HelloAck.</summary>
     public async Task ClientHandshakeAsync(CancellationToken cancellationToken)
     {
+        ResolvePeerIdentity();
         await RunHandshakeAsync(
             async token =>
             {
@@ -123,6 +124,9 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
             async token =>
             {
                 Frame frame = await ReadHandshakeFrameAsync(FrameKind.Hello, token).ConfigureAwait(false);
+
+                // Windows lets a pipe server read the client's token only after the client has sent data.
+                ResolvePeerIdentity();
                 HandshakeMessage hello = Handshake.Decode(frame.Payload, FrameKind.Hello);
                 PeerAppName = hello.Text;
 
@@ -174,6 +178,26 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
             _logger.Write(IpcLogLevel.Warning, IpcEventIds.HandshakeFailed, $"Handshake with {Peer} failed: {ex.Message}", ex);
             throw new IpcHandshakeException("The handshake failed: " + ex.Message, ex);
         }
+    }
+
+    private void ResolvePeerIdentity()
+    {
+        PeerIdentity identity;
+        try
+        {
+            identity = _connection.ResolvePeerIdentity();
+        }
+#pragma warning disable CA1031 // Transports must not throw here; if one does, continue with what is known.
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            _logger.Write(IpcLogLevel.Warning, IpcEventIds.TransportError, $"Reading the identity of {Peer} failed.", ex);
+            return;
+        }
+
+        IpcPeerInfo basic = _connection.Peer;
+        Peer = new IpcPeerInfo(identity.ProcessId ?? basic.ProcessId, basic.Description, identity);
+        _logger.Write(IpcLogLevel.Debug, IpcEventIds.PeerIdentityResolved, $"Peer identity for {basic.Description}: {identity}.");
     }
 
     private async Task<Frame> ReadHandshakeFrameAsync(FrameKind expected, CancellationToken cancellationToken)

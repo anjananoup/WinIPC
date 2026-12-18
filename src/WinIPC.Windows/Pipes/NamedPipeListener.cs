@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 using WinIPC.Windows.Interop;
+using WinIPC.Windows.Security;
 
 namespace WinIPC.Windows.Pipes;
 
@@ -19,6 +20,7 @@ internal sealed class NamedPipeListener : IIpcListener
     private readonly string _endpoint;
     private readonly string _path;
     private readonly NamedPipeTransportOptions _options;
+    private readonly string? _sddl;
     private readonly object _lock = new();
     private NamedPipeServerStream? _waiting;
     private bool _disposed;
@@ -28,6 +30,24 @@ internal sealed class NamedPipeListener : IIpcListener
         _endpoint = endpoint;
         _path = NamedPipeTransport.PipePath(endpoint);
         _options = options;
+        _sddl = BuildSddl(options.Access);
+    }
+
+    private static string? BuildSddl(PipeAccess access)
+    {
+        if (access.AccessMode == PipeAccess.Mode.NamedPipeDefault)
+        {
+            return null;
+        }
+
+        TokenFacts self = access.AccessMode is PipeAccess.Mode.Sddl ? new TokenFacts() : WindowsSecurity.ReadCurrentProcessToken();
+        string? sddl = access.BuildSddl(self.UserSid ?? string.Empty, self.LogonSid, WindowsSecurity.DerivePackageSid);
+        if (sddl is not null && access.AccessMode != PipeAccess.Mode.Sddl && self.UserSid is null)
+        {
+            throw new IpcTransportException("Reading the host's user SID failed, so the pipe permissions can't be built.");
+        }
+
+        return sddl;
     }
 
     public static NamedPipeListener Start(string endpoint, NamedPipeTransportOptions options)
@@ -81,7 +101,7 @@ internal sealed class NamedPipeListener : IIpcListener
         }
 
         int? processId = NativeMethods.GetNamedPipeClientProcessId(server.SafePipeHandle, out uint pid) ? (int)pid : null;
-        return new NamedPipeConnection(server, new IpcPeerInfo(processId, "pipe:" + _endpoint));
+        return new NamedPipeConnection(server, server.SafePipeHandle, isServer: true, new IpcPeerInfo(processId, "pipe:" + _endpoint));
     }
 
     public void Dispose()
@@ -108,6 +128,32 @@ internal sealed class NamedPipeListener : IIpcListener
         }
     }
 
+    private unsafe SafePipeHandle CreatePipe(uint openMode, uint pipeMode)
+    {
+        // NamedPipeDefault: null security attributes, so Windows applies its default descriptor.
+        if (_sddl is null)
+        {
+            return NativeMethods.CreateNamedPipe(_path, openMode, pipeMode, (uint)_options.MaxInstances, (uint)_options.BufferSize, (uint)_options.BufferSize, 0, IntPtr.Zero);
+        }
+
+        IntPtr descriptor = WindowsSecurity.SddlToSecurityDescriptor(_sddl);
+        try
+        {
+            var attributes = new SecurityNativeMethods.SECURITY_ATTRIBUTES
+            {
+                nLength = (uint)sizeof(SecurityNativeMethods.SECURITY_ATTRIBUTES),
+                lpSecurityDescriptor = descriptor,
+                bInheritHandle = 0,
+            };
+
+            return NativeMethods.CreateNamedPipe(_path, openMode, pipeMode, (uint)_options.MaxInstances, (uint)_options.BufferSize, (uint)_options.BufferSize, 0, (IntPtr)(&attributes));
+        }
+        finally
+        {
+            _ = SecurityNativeMethods.LocalFree(descriptor);
+        }
+    }
+
     private NamedPipeServerStream CreateInstance(bool first)
     {
         uint openMode = NativeMethods.PIPE_ACCESS_DUPLEX | NativeMethods.FILE_FLAG_OVERLAPPED;
@@ -122,17 +168,7 @@ internal sealed class NamedPipeListener : IIpcListener
             pipeMode |= NativeMethods.PIPE_REJECT_REMOTE_CLIENTS;
         }
 
-        // Phase 1: NamedPipeDefault access (null security attributes = the OS default DACL).
-        // PipeAccess modes (CurrentUser, CurrentSession, SDDL, presets) arrive in Phase 2.
-        SafePipeHandle handle = NativeMethods.CreateNamedPipe(
-            _path,
-            openMode,
-            pipeMode,
-            (uint)_options.MaxInstances,
-            (uint)_options.BufferSize,
-            (uint)_options.BufferSize,
-            0,
-            IntPtr.Zero);
+        SafePipeHandle handle = CreatePipe(openMode, pipeMode);
 
         if (handle.IsInvalid)
         {

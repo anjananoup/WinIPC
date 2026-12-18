@@ -115,6 +115,9 @@ public sealed class InMemoryTransport : IIpcTransport
 
         public IpcPeerInfo Peer { get; }
 
+        // Both ends live in this process; only the process ID is meaningful.
+        public PeerIdentity ResolvePeerIdentity() => new PeerIdentity(processId: CurrentProcessId);
+
         public void Dispose() => Stream.Dispose();
     }
 }

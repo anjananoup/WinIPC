@@ -1,0 +1,209 @@
+using System;
+using System.Diagnostics;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+using WinIPC.Windows;
+using WinIPC.Windows.Interop;
+using WinIPC.Windows.Security;
+using Xunit;
+
+namespace WinIPC.Tests;
+
+/// <summary>Pipe permissions and peer identity over real named pipes. Windows only.</summary>
+public class PipeSecurityTests
+{
+    private static readonly IIpcSerializer<string> Str = IpcSerializers.Utf8String;
+
+    private static string NewPipeName() => "winipc-sec-" + Guid.NewGuid().ToString("N");
+
+#pragma warning disable CA1416 // Guarded by WindowsFact.
+    private static string SelfSid() => WindowsSecurity.ReadCurrentProcessToken().UserSid!;
+
+    private static PipeAccess AccessFor(string mode) => mode switch
+    {
+        "default" => PipeAccess.NamedPipeDefault,
+        "user" => PipeAccess.CurrentUser(),
+        "session" => PipeAccess.CurrentSession(),
+        "users" => PipeAccess.Users(SelfSid()),
+        "sddl" => PipeAccess.Sddl($"D:P(A;;GA;;;{SelfSid()})"),
+        "integrity" => PipeAccess.CurrentUser().MinimumIntegrity(IpcIntegrityLevel.Medium),
+        _ => throw new ArgumentOutOfRangeException(nameof(mode)),
+    };
+
+    private static async Task<IpcHost> StartHostAsync(string name, PipeAccess access)
+    {
+        IpcHost host = new IpcHostBuilder(name).UseNamedPipes(o => o.Access = access).Build();
+        host.Requests.Handle("echo", Str, Str, (string s, IpcRequestContext ctx) => s);
+        await host.StartAsync();
+        return host;
+    }
+
+    /// <summary>Opens a raw client handle and reads the pipe's DACL and label as SDDL.</summary>
+    private static string ReadPipeSddl(string name)
+    {
+        using SafePipeHandle handle = NativeMethods.CreateFile(@"\\.\pipe\" + name, NativeMethods.ClientAccess, 0, IntPtr.Zero, NativeMethods.OPEN_EXISTING, 0, IntPtr.Zero);
+        Assert.False(handle.IsInvalid, "Opening the pipe failed: " + System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+        return WindowsSecurity.GetSecurityDescriptorSddl(handle) ?? throw new InvalidOperationException("Reading the security descriptor failed.");
+    }
+
+    [WindowsTheory]
+    [InlineData("default")]
+    [InlineData("user")]
+    [InlineData("session")]
+    [InlineData("users")]
+    [InlineData("sddl")]
+    [InlineData("integrity")]
+    public async Task Each_access_mode_lets_the_same_user_connect(string mode)
+    {
+        string name = NewPipeName();
+        using IpcHost host = await StartHostAsync(name, AccessFor(mode));
+        using IpcClient client = new IpcClientBuilder(name).UseNamedPipes().Build();
+        await client.ConnectAsync();
+        Assert.Equal("ok", (await client.Requests.SendAsync("echo", "ok", Str, Str)).Value);
+    }
+
+    [WindowsFact]
+    public async Task CurrentUser_applies_a_protected_dacl_that_denies_network_logons()
+    {
+        string name = NewPipeName();
+        using IpcHost host = await StartHostAsync(name, PipeAccess.CurrentUser());
+        string sddl = ReadPipeSddl(name);
+
+        Assert.StartsWith("D:P", sddl, StringComparison.Ordinal);
+        Assert.Matches(@"\(D;;[A-Z0-9x]+;;;NU\)", sddl);
+        Assert.Contains(";;;" + SelfSid() + ")", sddl, StringComparison.Ordinal);
+        Assert.DoesNotContain(";;;WD)", sddl, StringComparison.Ordinal); // no Everyone
+        Assert.DoesNotContain(";;;AN)", sddl, StringComparison.Ordinal); // no Anonymous
+    }
+
+    [WindowsFact]
+    public async Task AllowPackages_adds_the_package_sid_and_a_low_label()
+    {
+        string name = NewPipeName();
+        using IpcHost host = await StartHostAsync(name, PipeAccess.CurrentUser().AllowPackages("WinIPC.Test_8wekyb3d8bbwe"));
+        string sddl = ReadPipeSddl(name);
+
+        Assert.Contains(WindowsSecurity.DerivePackageSid("WinIPC.Test_8wekyb3d8bbwe"), sddl, StringComparison.Ordinal);
+        Assert.StartsWith("S-1-15-2-", WindowsSecurity.DerivePackageSid("WinIPC.Test_8wekyb3d8bbwe"), StringComparison.Ordinal);
+        Assert.Contains("S:(ML;;NWNR;;;LW)", sddl, StringComparison.Ordinal);
+    }
+
+    [WindowsFact]
+    public async Task Invalid_sddl_stops_the_host_from_starting()
+    {
+        using IpcHost host = new IpcHostBuilder(NewPipeName()).UseNamedPipes(o => o.Access = PipeAccess.Sddl("not sddl")).Build();
+        await Assert.ThrowsAsync<IpcTransportException>(() => host.StartAsync());
+    }
+
+    [WindowsFact]
+    public async Task A_client_the_dacl_does_not_allow_is_denied()
+    {
+        string name = NewPipeName();
+        using IpcHost host = await StartHostAsync(name, PipeAccess.Sddl("D:P(A;;GA;;;SY)"));
+        using IpcClient client = new IpcClientBuilder(name).UseNamedPipes().Configure(o => o.ConnectTimeout = TimeSpan.FromSeconds(2)).Build();
+
+        IpcTransportException ex = await Assert.ThrowsAsync<IpcTransportException>(() => client.ConnectAsync());
+        Assert.Contains("denied", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [WindowsTheory]
+    [InlineData("default", false)]
+    [InlineData("user", false)]
+    [InlineData("low", true)]
+    [InlineData("packages", true)]
+    public async Task Low_integrity_clients_are_admitted_only_when_the_label_allows_it(string mode, bool admitted)
+    {
+        string name = NewPipeName();
+        PipeAccess access = mode switch
+        {
+            "low" => PipeAccess.CurrentUser().MinimumIntegrity(IpcIntegrityLevel.Low),
+            "packages" => PipeAccess.CurrentUser().AllowPackages("WinIPC.Test_8wekyb3d8bbwe"),
+            _ => AccessFor(mode),
+        };
+        using IpcHost host = await StartHostAsync(name, access);
+
+        int error = LowIntegrityProbe.TryOpen(name);
+        if (admitted)
+        {
+            Assert.Equal(0, error);
+        }
+        else
+        {
+            Assert.Equal(NativeMethods.ERROR_ACCESS_DENIED, error);
+        }
+    }
+
+    [WindowsFact]
+    public async Task Host_reads_the_client_identity()
+    {
+        string name = NewPipeName();
+        using IpcHost host = new IpcHostBuilder(name).UseNamedPipes().Build();
+        var seen = new TaskCompletionSource<PeerIdentity>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Requests.Handle("who", Str, Str, (string s, IpcRequestContext ctx) =>
+        {
+            seen.TrySetResult(ctx.Sender.Identity);
+            return s;
+        });
+        await host.StartAsync();
+
+        using IpcClient client = new IpcClientBuilder(name).UseNamedPipes().Build();
+        await client.ConnectAsync();
+        await client.Requests.SendAsync("who", "x", Str, Str);
+        PeerIdentity id = await seen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        using Process self = Process.GetCurrentProcess();
+        Assert.Equal(self.Id, id.ProcessId);
+        Assert.Equal(SelfSid(), id.UserSid);
+        Assert.Equal(self.SessionId, id.SessionId);
+        Assert.StartsWith("S-1-5-5-", id.LogonSid, StringComparison.Ordinal);
+        Assert.NotEqual(IpcIntegrityLevel.Unknown, id.IntegrityLevel);
+        Assert.NotNull(id.IsElevated);
+        Assert.False(id.IsAppContainer);
+        Assert.Null(id.PackageFamilyName);
+        Assert.Equal(self.MainModule!.FileName, id.ImagePath, ignoreCase: true);
+        Assert.NotNull(id.ProcessStartTime);
+        Assert.True(Math.Abs((id.ProcessStartTime!.Value.UtcDateTime - self.StartTime.ToUniversalTime()).TotalSeconds) < 2);
+        Assert.Null(id.PipeOwnerSid);
+    }
+
+    [WindowsFact]
+    public async Task Client_reads_the_host_identity_and_pipe_owner()
+    {
+        string name = NewPipeName();
+        using IpcHost host = await StartHostAsync(name, PipeAccess.CurrentUser());
+        using IpcClient client = new IpcClientBuilder(name).UseNamedPipes().Build();
+        await client.ConnectAsync();
+
+        PeerIdentity id = client.Session!.Peer.Identity;
+        using Process self = Process.GetCurrentProcess();
+        Assert.Equal(self.Id, id.ProcessId);
+        Assert.Equal(SelfSid(), id.UserSid);
+        Assert.NotNull(id.ImagePath);
+        Assert.NotNull(id.ProcessStartTime);
+
+        // Objects created by an elevated administrator are owned by the Administrators group.
+        Assert.True(id.PipeOwnerSid == SelfSid() || id.PipeOwnerSid == "S-1-5-32-544", "Unexpected pipe owner " + id.PipeOwnerSid);
+    }
+
+    [WindowsFact]
+    public async Task Disconnect_releases_the_peer_process_handle()
+    {
+        string name = NewPipeName();
+        using IpcHost host = await StartHostAsync(name, PipeAccess.CurrentUser());
+        using Process self = Process.GetCurrentProcess();
+        self.Refresh();
+        int before = self.HandleCount;
+
+        for (int i = 0; i < 20; i++)
+        {
+            using IpcClient client = new IpcClientBuilder(name).UseNamedPipes().Build();
+            await client.ConnectAsync();
+            await client.DisconnectAsync();
+        }
+
+        Assert.True(await TaskTestExtensions.EventuallyAsync(() => host.Sessions.Count == 0));
+        self.Refresh();
+        Assert.True(self.HandleCount - before < 30, $"Handle count grew from {before} to {self.HandleCount}.");
+    }
+#pragma warning restore CA1416
+}
