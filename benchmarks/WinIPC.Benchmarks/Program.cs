@@ -168,6 +168,72 @@ internal static class Benchmarks
             }
         }
 
+        // Four threads at once, each with its own keys, as in a process that hosts and connects several sessions.
+        Console.WriteLine();
+        Console.WriteLine("| Frame | 4 threads: HMAC per frame | 4 threads: AES-GCM per frame |");
+        Console.WriteLine("|---|---|---|");
+        foreach (int size in new[] { 64, 300, 4096 })
+        {
+            double hmacUs = Parallel4(size, gcm: false);
+            double gcmUs = Parallel4(size, gcm: true);
+            Console.WriteLine($"| {Size(size)} | {hmacUs:F2} µs | {gcmUs:F2} µs |");
+        }
+
+        static double Parallel4(int size, bool gcm)
+        {
+            const int Iterations = 400_000;
+            var ready = new Barrier(4);
+            double[] perThread = new double[4];
+            Thread[] threads = Enumerable.Range(0, 4).Select(t => new Thread(() =>
+            {
+                byte[] frame = new byte[size];
+                byte[] key = new byte[32];
+                key[0] = (byte)t;
+                byte[] tag = new byte[32];
+                byte[] nonce = new byte[12];
+                byte[] discarded = new byte[64];
+                using var hmac = IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, key);
+                using var aes = new AesGcm(key, 16);
+                for (int i = 0; i < Iterations / 10; i++)
+                {
+                    Once();
+                }
+
+                ready.SignalAndWait();
+                var watch = Stopwatch.StartNew();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    Once();
+                }
+
+                perThread[t] = watch.Elapsed.TotalMilliseconds * 1000 / Iterations;
+
+                void Once()
+                {
+                    if (gcm)
+                    {
+                        aes.Encrypt(nonce, frame.AsSpan(0, 33), discarded.AsSpan(0, 33), tag.AsSpan(0, 16), frame.AsSpan(33));
+                    }
+                    else
+                    {
+                        hmac.AppendData(frame);
+                        hmac.TryGetHashAndReset(tag, out _);
+                    }
+                }
+            })).ToArray();
+            foreach (Thread thread in threads)
+            {
+                thread.Start();
+            }
+
+            foreach (Thread thread in threads)
+            {
+                thread.Join();
+            }
+
+            return perThread.Average();
+        }
+
         static string Size(int bytes) => bytes >= 1024 * 1024 ? $"{bytes / (1024 * 1024)} MB" : bytes >= 1024 ? $"{bytes / 1024} KB" : $"{bytes} B";
     }
 
