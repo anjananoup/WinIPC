@@ -90,3 +90,7 @@ dotnet run -c Release --project benchmarks/WinIPC.Benchmarks -- all            #
 
 Named pipe tests and .NET Framework 4.8 tests run on Windows only; CI runs them on `windows-latest`.
 CI also publishes the sample with Native AOT, with trim and AOT warnings treated as errors.
+
+## License
+
+WinIPC is open source under the [MIT License](LICENSE). Contributions are welcome: open an issue or a pull request. Please report security problems privately, as described in [docs/SECURITY.md](docs/SECURITY.md#6-reporting-a-vulnerability).
