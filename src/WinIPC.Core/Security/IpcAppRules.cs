@@ -8,6 +8,10 @@ namespace WinIPC;
 /// A list of allowed-app rules. A peer is allowed when <b>any</b> rule matches; it then gets the union of the permissions
 /// of every matching rule. An empty list allows nobody.
 /// </summary>
+/// <remarks>
+/// A broad rule grants its permissions to everything it matches, whatever narrower rules say, because permissions add
+/// up. Keep each rule as narrow as its grants.
+/// </remarks>
 public sealed class IpcAppRules : IIpcPeerValidator
 {
     private readonly List<IpcAppRule> _rules = new();

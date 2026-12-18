@@ -1,6 +1,6 @@
 # WinIPC security: threat model and review
 
-This document says what WinIPC protects against and what it doesn't. It also records the Phase 7 security review, with what it found and fixed. For the mechanisms themselves, see DESIGN.md §4–5. For the bytes on the wire, see PROTOCOL.md.
+This document says what WinIPC protects against and what it doesn't, and how to choose each security setting (§4). It also records the Phase 7 security review, with what it found and fixed. For the mechanisms themselves, see DESIGN.md §4–5. For the bytes on the wire, see PROTOCOL.md.
 
 ## 1. Assets and boundaries
 
@@ -25,7 +25,7 @@ The security boundary is Windows' own: **user account plus integrity level** (pl
 | **PID reuse / process clone** | The peer exits and another process gets its PID | The peer's process handle is held for the session, so the PID can't be reused while the session lives. The process start time is compared with the connection time. Stream connections must come from the same PID and start time. A process that has exited is detected (`CheckPeerLiveness`) |
 | **Connection-handle theft** | A process duplicates the pipe handle of an authenticated peer | Per-frame tags (AES-GCM or HMAC-SHA256) with per-direction keys and sequence numbers. A thief without the session key can't produce valid frames. Frames arriving after the peer process exited are refused |
 | **Malicious authenticated peer** | An allowed app that is compromised | Per-action permissions; size limits; a byte budget (`MaxBufferedInboundBytes`); count limits on requests, commands, streams, subscriptions and handshakes; publish rate limits; slow-consumer policies; strict parsing; sanitized file names. A peer can only waste its own session |
-| **Malformed input** | Fuzzers, bugs, version skew | The header is checked before allocation; decoders accept only exact payloads; any violation closes the session. Fuzzed in CI (§5) |
+| **Malformed input** | Fuzzers, bugs, version skew | The header is checked before allocation; decoders accept only exact payloads; any violation closes the session. Fuzzed in CI (§6) |
 
 ## 3. Known limits (by design)
 
@@ -37,7 +37,113 @@ The security boundary is Windows' own: **user account plus integrity level** (pl
 6. **File transfers trust the receiving app's decision.** A path the app chooses (`offer.Accept(path)`) is used as given. Only the sender's suggested name is sanitized.
 7. **Client-side buffering of received events** is bounded by count (`MaxQueuedReceivedEvents`) and the host's per-topic size, not by a byte budget. The host is authenticated by the client's `TrustHosts` checks.
 
-## 4. Security review, Phase 7
+## 4. Choosing security settings
+
+WinIPC's defaults behave like a plain Windows named pipe with a small always-on baseline (DESIGN.md §4.3), so an app works before it sets anything. The defaults are not a policy for production. This section lists every security setting with what it does, its risks and when to use it. The same text is in each setting's API docs.
+
+### 4.1 Start from your situation
+
+| Situation | Host | Client |
+|---|---|---|
+| Desktop app and its helpers, one user | `IpcSecurityPreset.SameUserSession()` or `PipeAccess.CurrentUser()`, plus `AllowApps` pinning your signer or package | `TrustHosts` with the same signer |
+| Host starts its own worker processes | `IpcSecurityPreset.ParentChild()` | `UseParentSecret()` |
+| Windows service serving signed-in users | `IpcSecurityPreset.ServiceHost("IU")`, plus `AllowApps` and `RequirePermission` on every privileged action | `TrustHosts(r => r.AnyProcess().User("S-1-5-18"))` or the service's signer |
+| Sandboxed MSIX / UWP / WinUI clients | `IpcSecurityPreset.PackagedApps(familyNames)` | `TrustHosts` with the host's signer |
+| Apps that OS identity can't tell apart (same user, unsigned) | `PipeAccess.CurrentUser()` plus `IpcHandshake.PreSharedKey(key)` provisioned at install | the same key |
+| Prototype, tests | defaults | defaults |
+
+Whatever you choose, require a permission for every action that reads private data or changes state, and grant permissions per rule with `Grant(...)`.
+
+### 4.2 Every setting
+
+**Who can open the pipe** (`NamedPipeTransportOptions.Access`, host only; enforced by Windows before any byte is read):
+
+| Option | Behaviour | Risks | Use when |
+|---|---|---|---|
+| `NamedPipeDefault` (default) | Windows' default descriptor: full control for SYSTEM, Administrators and the creator; read for Everyone and Anonymous | Other users can open a read-only handle (they can't send frames). Elevated processes can always connect. Low-integrity clients can't write | You want plain-pipe behaviour unchanged |
+| `CurrentUser()` | Only the host's account, any sign-in; network logons denied | Every program of that user, including other sign-ins, can connect | **Recommended** for same-user apps |
+| `CurrentSession()` | Only the host's logon session | Scheduled tasks, `runas` and other sign-ins of the same user are locked out | Host and clients always share one sign-in |
+| `Users(sids…)` | Host's account plus listed accounts or groups, read/write without the right to create pipe instances | Broad groups (`AU`, `BU`) admit every local user | Service or elevated host serving users; prefer `IU` or explicit SIDs |
+| `Sddl("…")` | Exactly your descriptor, nothing added | Easy to make too open; no network deny, no label, clients with `GA` can create rival instances | No other mode fits |
+| `.AllowPackages(pfns…)` | Adds each package's AppContainer SID and lowers the label to Low | Any Low-integrity process the DACL admits can open the pipe | Sandboxed clients; always with package peer rules |
+| `.MinimumIntegrity(level)` | Mandatory label: clients below the level can't read or write | Clients below the level fail with "access denied" | An elevated host refusing non-elevated clients |
+
+**Baseline protections** (`NamedPipeTransportOptions`; each `Allow…` turns one off):
+
+| Option | Default | Risk when turned on | Recommendation |
+|---|---|---|---|
+| `AllowRemoteClients` | off (`PIPE_REJECT_REMOTE_CLIENTS`) | Reachable over SMB; frames are not encrypted, and the default handshake's key is derivable from wire bytes | Leave off; use TLS between machines |
+| `AllowHostImpersonation` (client) | off (`SECURITY_IDENTIFICATION`) | The host, or a squatter on the name, can act as the client's user | Leave off unless the host impersonates on purpose and the client uses `TrustHosts` |
+| `AllowSharedPipeName` | off (`FILE_FLAG_FIRST_PIPE_INSTANCE`) | Clients may reach a process that took the name first, unnoticed | Leave off; if needed, clients must use `TrustHosts` |
+
+**Which peers are accepted** (`Security.PeerValidator`; host: `AllowApps`, client: `TrustHosts`):
+
+| Option | Behaviour | Risks | Use when |
+|---|---|---|---|
+| none (default) | Host: every process the pipe admits, with every permission. Client: any process serving the name | Host: pipe access is the only barrier. Client: a name squatter gets the client's requests | Prototypes; or pipe access already limits clients to fully trusted ones |
+| `Package(pattern)` | Package family from the process token; publisher ID pins the certificate | A wildcard that drops the publisher ID matches anyone's package | **Recommended** for MSIX apps |
+| `Publisher(thumbprint)` / `SignedBy` | Trusted Authenticode signature from your certificate | Every program signed with it matches, old versions included | **Recommended** for signed apps |
+| `WithSha256(hash)` | One exact build | Each update needs a new rule | Unsigned apps that rarely change |
+| `Executable(path)` alone | OS-reported image path | As weak as the folder's permissions; user-writable folders prove nothing | Only under admin-only folders, or combined with a signature or hash |
+| `AnyProcess()` + `SameUser()` / `SameSession()` / `User(sid)` | Account or sign-in only | Every program of that account | Narrowing other rules, service-host checks |
+| `MinimumIntegrity`, `RequireElevated`, `AppContainerOnly` | Extra conditions on any rule | None on their own | Tightening a rule |
+| `Custom` / `Where` / your `IIpcPeerValidator` | Your code, on OS-reported fields | Only as good as your code; exceptions count as a mismatch | Rules the built-ins can't express |
+
+Rules add up: a peer gets the union of the grants of every rule it matches, and a rule with no `Grant(...)` grants `"*"`.
+
+**Per-action permissions** (`Security.RequirePermission(pattern, permission)`, topic `PublishPermission` / `SubscribePermission`):
+
+| Behaviour | Risks | Recommendation |
+|---|---|---|
+| Checked on every message against the permissions the validator granted; missing → `Denied` | Actions with no requirement are open to every admitted peer. A peer admitted without rules holds `"*"`. Patterns are case-sensitive, so a typo leaves an action open | Require a permission for every sensitive action; consider `RequirePermission("*", "app.use")` as a baseline; grant per rule |
+
+**How peers prove themselves** (`Security.Handshake`; both sides must match):
+
+| Mode | Protects against | Risks | Use when |
+|---|---|---|---|
+| `OsIdentity` (default) | Everyone the pipe access and peer rules keep out | The session key's secret crosses the pipe in clear (readable only by a process that already holds a duplicate of the connection handle) | **Most apps**, with pipe access and peer rules |
+| `ParentChild()` | Every process the host didn't start, even of the same user | Same-user code that reads the child's memory before it connects | Workers and plug-ins the host launches |
+| `PreSharedKey(key)` | Processes without the key; the session key isn't derivable from pipe bytes | The key is only as safe as its storage; anyone with it can act as either side | OS identity can't tell your apps apart, or a key is already provisioned |
+| `Custom(authenticator)` | Whatever your proofs check | Only as strong as your code; bind proofs to `TranscriptHash`, return a session secret | Tokens, certificates, existing auth |
+
+**Checks on every frame** (`Security.MessageIntegrity`):
+
+| Option | Behaviour | Risks | Use when |
+|---|---|---|---|
+| `Auto` (default) | AES-GCM tag where both sides support it, else HMAC-SHA256; never `None` | None known; no encryption | **Always**, unless a policy names an algorithm |
+| `Hmac` | HMAC-SHA256, 16-byte tag, all platforms | Slower on large messages (about 2 GB/s per core) | A policy requires HMAC |
+| `AesGcm` | GMAC tag, net8.0 with AES instructions (about 10 GB/s per core) | `Build()` throws where unsupported; refuses `Hmac`-only peers | You'd rather fail than use HMAC |
+| `None` | No tag | A holder of a duplicate connection handle can inject, change, replay or drop frames | Debugging, or a transport authenticated end to end |
+
+`CheckPeerLiveness` (default on) closes a session whose peer process exited while frames keep arriving. `PeerExitGracePeriod` (default 2 s) is how long already-sent frames are accepted after the exit. Leave both as they are.
+
+**Limits** (`IpcOptions`, `IpcHostOptions`; they can be changed but not removed):
+
+| Setting | Default | Raising it | Lowering it |
+|---|---|---|---|
+| `MaxMessageSize` | 4 MB | One message uses more memory; use a stream for large data | Larger messages are refused |
+| `MaxBufferedInboundBytes` | 64 MB per session | Worst case is this times `MaxConnections` | Busy peers get `Busy` sooner |
+| `MaxConcurrentRequests` | 64 | Blocking handlers can hold more pool threads | More `Busy` under load |
+| `MaxQueuedCommands` | 1024 | More memory per session (bounded by the byte budget) | Commands dropped as `Busy` |
+| `MaxConnections` / `MaxPendingHandshakes` | 256 / 32 | More sessions or half-open connections per host | Legitimate clients refused |
+| `HandshakeTimeout` | 5 s | Silent connections hold handshake slots longer | Slow machines may fail to connect |
+| `MaxSubscriptionsPerSession`, `MaxConcurrentIncomingStreams` | 256, 4 | More host work per client | Clients refused |
+| `IncludeExceptionDetails` | off | Exception messages (paths, internals) reach the peer | n/a |
+| `IpcFileReceiveOptions.MaxFileSize` / `Overwrite` | 1 GB / `AutoRename` | Bigger files; `Overwrite` lets a peer replace earlier files | n/a |
+
+**Topics** (`IpcTopicOptions`): publishing is `HostOnly` and subscribing `AnyPeer` by default, so every admitted client can read every event. Use `Permission` for private topics, don't make a topic with secrets `Sticky` unless only trusted peers can subscribe, and keep a publish rate limit for client-published topics.
+
+**Presets** (`IpcSecurityPreset`): starting points that set pipe access, peer rules and handshake together. They don't add per-action permissions.
+
+| Preset | Pipe access | Peer rules | Handshake | Still add |
+|---|---|---|---|---|
+| `Default` | `NamedPipeDefault` | none | `OsIdentity` | everything, for production |
+| `SameUserSession()` | `CurrentSession` | any process in the same sign-in | `OsIdentity` | `AllowApps` with your signer |
+| `ServiceHost(sids)` | `Users(sids)` | none | `OsIdentity` | `AllowApps`, `RequirePermission` |
+| `PackagedApps(pfns)` | `CurrentUser` + packages | the listed packages | `OsIdentity` | `RequirePermission` |
+| `ParentChild()` | `CurrentUser` | none (the secret decides) | `ParentChild` | `RequirePermission` if children differ |
+
+## 5. Security review, Phase 7
 
 The review covered the protocol layer, handshake and key schedule, session state machine, stream protocol and file handling, the named-pipe transport, resource limits, and logging. Every fix has a regression test that fails without it.
 
@@ -63,7 +169,7 @@ The review covered the protocol layer, handshake and key schedule, session state
 - **Pooled receive buffers (1.0.0-rc.2).** Request, response and command payloads of 16 KB or more are rented from `ArrayPool<byte>.Shared`. Each frame has one owner that gives the buffer back once, after the handler or the waiting caller has deserialized it; giving it back twice is impossible (`Frame.Release` is idempotent), and a frame that is dropped without release is simply collected. Serializers only see a span of exactly the payload length, so bytes left in a reused buffer are never exposed. `LargePayloadTests` runs 48 concurrent mixed-size requests and checks every echo byte for byte.
 - **Reflection and AOT.** No reflection anywhere; every project is AOT- and trim-analyzed with warnings as errors, and the samples are published with Native AOT in CI.
 
-## 5. Fuzzing
+## 6. Fuzzing
 
 `tests/WinIPC.Tests/FuzzTests.cs` runs with every CI build:
 
@@ -72,6 +178,6 @@ The review covered the protocol layer, handshake and key schedule, session state
 
 Seeds are fixed, so a failure reproduces. `WINIPC_FUZZ_ITERATIONS` and `WINIPC_FUZZ_SESSIONS` scale a run. The review ran 20,000 inputs per decoder and 400 corrupted sessions with no findings. A coverage-guided fuzzer (SharpFuzz with libFuzzer or AFL) can reuse the same targets; that is left for later.
 
-## 6. Reporting a vulnerability
+## 7. Reporting a vulnerability
 
 Please report security problems privately through GitHub's "Report a vulnerability" (Security tab of the repository) rather than in a public issue.

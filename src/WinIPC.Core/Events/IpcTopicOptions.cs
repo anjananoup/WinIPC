@@ -25,6 +25,11 @@ public enum IpcSlowConsumerPolicy
 }
 
 /// <summary>Settings for one topic, fixed when the host declares it.</summary>
+/// <remarks>
+/// Topic access is checked on top of the host's peer rules. <b>Recommendation:</b> keep publishing host-only unless
+/// clients must publish, and use <see cref="IpcTopicAccess.Permission"/> for any topic whose events are private: every
+/// subscriber the topic allows sees every event body and its metadata.
+/// </remarks>
 public sealed class IpcTopicOptions
 {
     /// <summary>Who may publish. Default <see cref="IpcTopicAccess.HostOnly"/>.</summary>
@@ -33,13 +38,18 @@ public sealed class IpcTopicOptions
     /// <summary>The permission a client needs to publish when <see cref="Publish"/> is <see cref="IpcTopicAccess.Permission"/>.</summary>
     public string? PublishPermission { get; set; }
 
-    /// <summary>Who may subscribe. Default <see cref="IpcTopicAccess.AnyPeer"/>.</summary>
+    /// <summary>
+    /// Who may subscribe. Default <see cref="IpcTopicAccess.AnyPeer"/>: every connected client can read the topic's events.
+    /// </summary>
     public IpcTopicAccess Subscribe { get; set; } = IpcTopicAccess.AnyPeer;
 
     /// <summary>The permission a client needs to subscribe when <see cref="Subscribe"/> is <see cref="IpcTopicAccess.Permission"/>.</summary>
     public string? SubscribePermission { get; set; }
 
-    /// <summary>When true, the host keeps the last event and sends it to each new subscriber right after it subscribes. Default false.</summary>
+    /// <summary>
+    /// When true, the host keeps the last event and sends it to each new subscriber right after it subscribes. Default false.
+    /// A sticky event stays readable by every later subscriber, so don't make a topic with secrets sticky unless only trusted peers can subscribe.
+    /// </summary>
     public bool Sticky { get; set; }
 
     /// <summary>The largest event body, in bytes. Default 64 KB. Use a Stream for large data.</summary>
@@ -51,7 +61,10 @@ public sealed class IpcTopicOptions
     /// <summary>The most events queued for one subscriber on this topic. Default 256.</summary>
     public int MaxQueuedEvents { get; set; } = 256;
 
-    /// <summary>How many events per second one client may publish to this topic. 0 means no limit. Default 100.</summary>
+    /// <summary>
+    /// How many events per second one client may publish to this topic. 0 means no limit. Default 100. With no limit, one
+    /// publishing client can flood every subscriber.
+    /// </summary>
     public int PublishRatePerSecond { get; set; } = 100;
 
     /// <summary>How many events a client may publish in a burst above the rate. Default 100.</summary>
