@@ -35,7 +35,7 @@ The security boundary is Windows' own: **user account plus integrity level** (pl
 4. **The default pipe DACL (`NamedPipeDefault`)** gives Everyone read access. That can't be used to send frames, but it is broader than needed. Prefer `CurrentUser()` or a preset.
 5. **Event payloads and metadata are visible to every subscriber the topic allows.** Topics have their own access rules (`IpcTopicAccess`); a sensitive topic should use `Permission`.
 6. **File transfers trust the receiving app's decision.** A path the app chooses (`offer.Accept(path)`) is used as given. Only the sender's suggested name is sanitized.
-7. **Received events wait in a bounded queue and are dropped when it is full.** The queue for local event handlers is bounded by count (`MaxQueuedReceivedEvents`, 1024) and by bytes (`MaxQueuedReceivedEventBytes`, 16 MB). When handlers fall behind, new events are dropped and logged rather than buffered, so a topic where every event matters needs handlers that keep up, or a request/response design instead.
+7. **Received events wait in a bounded queue and are dropped when it is full.** The queue for local event handlers is bounded by count (`MaxQueuedReceivedEvents`, 1024) and by bytes (`MaxQueuedReceivedEventBytes`, 16 MB). The limits are shared by all topics. When handlers fall behind, new events are dropped and logged rather than buffered, so a topic where every event matters needs handlers that keep up, or a request/response design instead.
 
 ## 4. Choosing security settings
 
