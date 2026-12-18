@@ -57,6 +57,8 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     private long _nextCorrelationId;
     private long _sendSequence;
     private long _receiveSequence;
+    private const int CoalesceBytes = 64 * 1024;
+    private readonly List<PendingWrite> _batch = new(); // used only by the write loop
     private long _bufferedInbound; // bytes of received request and command payloads still held; see MaxBufferedInboundBytes
     private long _lastReceivedMs;
     private long _lastSentMs;
@@ -807,16 +809,10 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
             while (true)
             {
                 await _writeSignal.WaitAsync(_lifetime.Token).ConfigureAwait(false);
-                if (_controlQueue.Reader.TryRead(out OutgoingFrame? frame))
+                if (TryTakeOutgoing(out OutgoingFrame? frame))
                 {
-                    Interlocked.Decrement(ref _controlPending);
+                    await WriteBatchAsync(frame!).ConfigureAwait(false);
                 }
-                else if (!_normalQueue.Reader.TryRead(out frame) && !_eventOutbox.TryDequeue(out frame))
-                {
-                    continue;
-                }
-
-                await WriteFrameAsync(frame).ConfigureAwait(false);
             }
         }
         catch (Exception ex) when (Volatile.Read(ref _closed) == 1)
@@ -838,26 +834,91 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         }
     }
 
-    private async Task WriteFrameAsync(OutgoingFrame frame)
+    /// <summary>Next frame to send: control frames first, then normal frames, then events.</summary>
+    private bool TryTakeOutgoing(out OutgoingFrame? frame)
     {
+        if (_controlQueue.Reader.TryRead(out frame))
+        {
+            Interlocked.Decrement(ref _controlPending);
+            return true;
+        }
+
+        return _normalQueue.Reader.TryRead(out frame) || _eventOutbox.TryDequeue(out frame);
+    }
+
+    /// <summary>
+    /// Writes <paramref name="first"/> together with the frames already queued behind it, up to about
+    /// <see cref="CoalesceBytes"/>, in one write. Each write can cost a kernel transition and a completion-port round trip,
+    /// so a burst of small frames goes out at once. Flushes only when nothing else is waiting.
+    /// </summary>
+    private async Task WriteBatchAsync(OutgoingFrame first)
+    {
+        _batch.Clear();
+        int total = 0;
         try
         {
-            byte[] bytes = FrameCodec.Encode(frame.Kind, frame.Flags, ++_sendSequence, frame.CorrelationId, frame.TimeoutMs, frame.Action, frame.Payload, _mac);
-            await _stream.WriteAsync(bytes, 0, bytes.Length, _lifetime.Token).ConfigureAwait(false);
+            OutgoingFrame? frame = first;
+            while (true)
+            {
+                byte[] bytes = FrameCodec.Encode(frame!.Kind, frame.Flags, ++_sendSequence, frame.CorrelationId, frame.TimeoutMs, frame.Action, frame.Payload, _mac);
+                _batch.Add(new PendingWrite(frame, bytes));
+                total += bytes.Length;
 
-            // Flush once a burst is written, not after every frame (each queued frame releases the signal once).
+                // Each queued frame released the signal once, so taking a count claims the next frame.
+                if (total >= CoalesceBytes || !_writeSignal.Wait(0) || !TryTakeOutgoing(out frame))
+                {
+                    break;
+                }
+            }
+
+            if (_batch.Count == 1)
+            {
+                await _stream.WriteAsync(_batch[0].Bytes, 0, total, _lifetime.Token).ConfigureAwait(false);
+            }
+            else if (total <= 2 * CoalesceBytes)
+            {
+                byte[] combined = new byte[total];
+                int offset = 0;
+                foreach (PendingWrite write in _batch)
+                {
+                    Buffer.BlockCopy(write.Bytes, 0, combined, offset, write.Bytes.Length);
+                    offset += write.Bytes.Length;
+                }
+
+                await _stream.WriteAsync(combined, 0, total, _lifetime.Token).ConfigureAwait(false);
+            }
+            else
+            {
+                // A large frame joined the batch: don't copy it, write the frames one after another.
+                foreach (PendingWrite write in _batch)
+                {
+                    await _stream.WriteAsync(write.Bytes, 0, write.Bytes.Length, _lifetime.Token).ConfigureAwait(false);
+                }
+            }
+
             if (_writeSignal.CurrentCount == 0)
             {
                 await _stream.FlushAsync(_lifetime.Token).ConfigureAwait(false);
             }
 
             Volatile.Write(ref _lastSentMs, MonotonicClock.NowMs);
-            frame.Written?.TrySetResult(true);
+            foreach (PendingWrite write in _batch)
+            {
+                write.Frame.Written?.TrySetResult(true);
+            }
         }
         catch
         {
-            frame.Written?.TrySetResult(false);
+            foreach (PendingWrite write in _batch)
+            {
+                write.Frame.Written?.TrySetResult(false);
+            }
+
             throw;
+        }
+        finally
+        {
+            _batch.Clear();
         }
     }
 
@@ -1728,6 +1789,19 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         public IpcStatus Status { get; }
 
         public string Message { get; }
+    }
+
+    private readonly struct PendingWrite
+    {
+        public PendingWrite(OutgoingFrame frame, byte[] bytes)
+        {
+            Frame = frame;
+            Bytes = bytes;
+        }
+
+        public OutgoingFrame Frame { get; }
+
+        public byte[] Bytes { get; }
     }
 
     private sealed class QueuedCommand
