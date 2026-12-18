@@ -91,8 +91,8 @@ public class FuzzTests
         }
     }
 
-    // One host per integrity setting: none, HMAC and AES-GCM.
-    private static readonly string[] Endpoints = { "fuzz", "fuzz-hmac", "fuzz-gcm" };
+    // One host per integrity setting: none, HMAC and (where available) AES-GCM.
+    private static readonly string[] Endpoints = FrameMac.AesGcmSupported ? new[] { "fuzz", "fuzz-hmac", "fuzz-gcm" } : new[] { "fuzz", "fuzz-hmac" };
 
     private static IpcMessageIntegrity IntegrityFor(string endpoint) => endpoint switch
     {
@@ -132,7 +132,7 @@ public class FuzzTests
                 o.StreamChunkSize = IpcOptions.MinChunkSize;
             })
             .Build();
-        using IpcHost gcmHost = new IpcHostBuilder("fuzz-gcm")
+        using IpcHost? gcmHost = !FrameMac.AesGcmSupported ? null : new IpcHostBuilder("fuzz-gcm")
             .UseTransport(transport)
             .UseLogger(log)
             .Configure(o =>
@@ -143,7 +143,7 @@ public class FuzzTests
             })
             .Build();
 
-        foreach (IpcHost h in new[] { host, hmacHost, gcmHost })
+        foreach (IpcHost h in gcmHost is null ? new[] { host, hmacHost } : new[] { host, hmacHost, gcmHost })
         {
             h.Requests.Handle("echo", IpcSerializers.Bytes, IpcSerializers.Bytes, (byte[] b, IpcRequestContext _) => b);
             h.Commands.Handle("note", IpcSerializers.Bytes, (byte[] _, IpcCommandContext _) => { });

@@ -13,7 +13,7 @@ using WinIPC.Windows;
 
 // WinIPC benchmarks. A plain console app with no benchmark framework, so it also runs as a Native AOT binary.
 //
-//   WinIPC.Benchmarks [all|latency|throughput|events|transfer] [--pipes] [--hmac|--gcm|--no-hmac] [--size 10GB] [--chunk 2MB]
+//   WinIPC.Benchmarks [all|latency|throughput|events|transfer|crypto] [--pipes] [--hmac|--gcm|--no-hmac] [--size 10GB] [--chunk 2MB]
 //
 // --pipes uses named pipes (Windows); the default is the in-memory transport, which measures the library itself.
 // Results are indicative: run on an idle machine, Release build, and compare runs on the same machine only.
@@ -35,6 +35,9 @@ switch (settings.Mode)
     case "transfer":
         await Benchmarks.TransferAsync(settings);
         break;
+    case "crypto":
+        Benchmarks.Crypto();
+        break;
     case "all":
         await Benchmarks.LatencyAsync(settings);
         await Benchmarks.ThroughputAsync(settings);
@@ -42,7 +45,7 @@ switch (settings.Mode)
         await Benchmarks.TransferAsync(settings);
         break;
     default:
-        Console.WriteLine("Usage: WinIPC.Benchmarks [all|latency|throughput|events|transfer] [--pipes] [--hmac|--gcm|--no-hmac] [--size 1GB] [--chunk 2MB]");
+        Console.WriteLine("Usage: WinIPC.Benchmarks [all|latency|throughput|events|transfer|crypto] [--pipes] [--hmac|--gcm|--no-hmac] [--size 1GB] [--chunk 2MB]");
         return 1;
 }
 
@@ -123,6 +126,51 @@ internal sealed class Settings
 
 internal static class Benchmarks
 {
+    /// <summary>Cost of one frame tag with each algorithm, by frame size, using the same .NET APIs as the library.</summary>
+    public static void Crypto()
+    {
+        Console.WriteLine($"AES-GCM supported: {AesGcm.IsSupported}, AES-NI: {System.Runtime.Intrinsics.X86.Aes.IsSupported}");
+        Console.WriteLine();
+        Console.WriteLine("| Frame | HMAC-SHA256 per frame | AES-GCM per frame | HMAC MB/s | AES-GCM MB/s |");
+        Console.WriteLine("|---|---|---|---|---|");
+        byte[] key = new byte[32];
+        using var hmac = IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, key);
+        using var gcm = new AesGcm(key, 16);
+        byte[] tag = new byte[32];
+        byte[] nonce = new byte[12];
+        byte[] discarded = new byte[64];
+        foreach (int size in new[] { 64, 300, 4096, 64 * 1024, 1024 * 1024 })
+        {
+            byte[] frame = new byte[size];
+            int iterations = Math.Max(20, (int)(200L * 1024 * 1024 / size));
+            double hmacUs = Time(() =>
+            {
+                hmac.AppendData(frame);
+                hmac.TryGetHashAndReset(tag, out _);
+            });
+            double gcmUs = Time(() => gcm.Encrypt(nonce, frame.AsSpan(0, 33), discarded.AsSpan(0, 33), tag.AsSpan(0, 16), frame.AsSpan(33)));
+            Console.WriteLine($"| {Size(size)} | {hmacUs:F2} µs | {gcmUs:F2} µs | {size / hmacUs:F0} | {size / gcmUs:F0} |");
+
+            double Time(Action tagOnce)
+            {
+                for (int i = 0; i < Math.Max(5, iterations / 10); i++)
+                {
+                    tagOnce();
+                }
+
+                var watch = Stopwatch.StartNew();
+                for (int i = 0; i < iterations; i++)
+                {
+                    tagOnce();
+                }
+
+                return watch.Elapsed.TotalMilliseconds * 1000 / iterations;
+            }
+        }
+
+        static string Size(int bytes) => bytes >= 1024 * 1024 ? $"{bytes / (1024 * 1024)} MB" : bytes >= 1024 ? $"{bytes / 1024} KB" : $"{bytes} B";
+    }
+
     private const int Batch = 512;
 
     private static int _endpointCounter;

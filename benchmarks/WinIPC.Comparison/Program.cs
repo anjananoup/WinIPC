@@ -93,15 +93,18 @@ static async Task<double> Throughput(ISubject subject)
     byte[] body = new byte[256];
     const int workers = 64;
     const int perWorker = 1000;
+    await Run(perWorker / 10); // warm-up
     var watch = Stopwatch.StartNew();
-    await Task.WhenAll(Enumerable.Range(0, workers).Select(async _ =>
+    await Run(perWorker);
+    return workers * perWorker / watch.Elapsed.TotalSeconds;
+
+    Task Run(int calls) => Task.WhenAll(Enumerable.Range(0, workers).Select(async _ =>
     {
-        for (int i = 0; i < perWorker; i++)
+        for (int i = 0; i < calls; i++)
         {
             Check(await subject.EchoAsync(body).ConfigureAwait(false), body.Length);
         }
     }));
-    return workers * perWorker / watch.Elapsed.TotalSeconds;
 }
 
 static void Check(byte[] reply, int size)
