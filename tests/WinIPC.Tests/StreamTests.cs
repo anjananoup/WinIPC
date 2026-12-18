@@ -251,7 +251,7 @@ public sealed class StreamTests : IDisposable
         {
             IpcStreamResult first = await pair.Client.Streams.SendAsync("big", file, "big.bin");
             Assert.Equal(IpcStatus.Disconnected, first.Status);
-            Assert.True(await TaskTestExtensions.EventuallyAsync(() => pair.HostLog.Entries.Any(e => e.Message.Contains("kept for resume", StringComparison.Ordinal))));
+            Assert.True(await TaskTestExtensions.EventuallyAsync(() => pair.HostLog.Entries.Any(e => e.Message.IndexOf("kept for resume", StringComparison.Ordinal) >= 0)));
 
             await pair.Client.ConnectAsync();
             IpcStreamResult second = await pair.Client.Streams.SendFileAsync("big", source, new IpcStreamSendOptions { ResumeTransferId = first.TransferId });
@@ -317,7 +317,7 @@ public sealed class StreamTests : IDisposable
             hostOptions: o => o.StreamChunkSize = 128 * 1024);
 
         Assert.True((await pair.Client.Streams.SendFileAsync("s", source)).IsSuccess);
-        Assert.Contains(pair.HostLog.Entries, e => e.Message.Contains("(128 KB chunks)", StringComparison.Ordinal));
+        Assert.Contains(pair.HostLog.Entries, e => e.Message.IndexOf("(128 KB chunks)", StringComparison.Ordinal) >= 0);
     }
 
     [Fact]
@@ -354,7 +354,7 @@ public sealed class StreamTests : IDisposable
 
         Frame? reply = await FrameCodec.ReadAsync(raw.Stream, new byte[FrameCodec.HeaderSize], 4096, CancellationToken.None);
         Assert.False(StreamCodec.DecodeJoined(reply!.Payload).Accepted);
-        Assert.Contains(pair.HostLog.Entries, e => e.Message.Contains("wrong proof", StringComparison.Ordinal));
+        Assert.Contains(pair.HostLog.Entries, e => e.Message.IndexOf("wrong proof", StringComparison.Ordinal) >= 0);
     }
 
     [Fact]
@@ -399,7 +399,7 @@ public sealed class StreamTests : IDisposable
             await Send(FrameKind.StreamChunk, 7, null, chunk);
         }
 
-        Assert.True(await TaskTestExtensions.EventuallyAsync(() => pair.HostLog.Entries.Any(e => e.Message.Contains("without waiting for acknowledgements", StringComparison.Ordinal))));
+        Assert.True(await TaskTestExtensions.EventuallyAsync(() => pair.HostLog.Entries.Any(e => e.Message.IndexOf("without waiting for acknowledgements", StringComparison.Ordinal) >= 0)));
         gate.TrySetResult(true);
         await Task.Delay(200);
 
