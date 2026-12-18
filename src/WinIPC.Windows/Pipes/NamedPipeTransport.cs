@@ -1,0 +1,82 @@
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using WinIPC.Windows.Pipes;
+
+namespace WinIPC.Windows;
+
+/// <summary>
+/// Named pipe transport. Pipes and client handles are created through P/Invoke so the baseline protections can be applied:
+/// remote clients rejected, the host limited to identifying (not impersonating) clients, clients never asking for the right
+/// to create pipe instances, and detection of a pipe name taken by another process.
+/// Works on Windows only.
+/// </summary>
+public sealed class NamedPipeTransport : IIpcTransport
+{
+    private readonly NamedPipeTransportOptions _options;
+
+    /// <summary>Creates the transport.</summary>
+    public NamedPipeTransport(NamedPipeTransportOptions? options = null)
+    {
+        _options = options ?? new NamedPipeTransportOptions();
+        _options.Validate();
+    }
+
+    /// <inheritdoc />
+    public IIpcListener Listen(string endpoint)
+    {
+        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        {
+            throw new PlatformNotSupportedException("The named pipe transport requires Windows.");
+        }
+
+        return NamedPipeListener.Start(endpoint, _options);
+    }
+
+    /// <inheritdoc />
+    public Task<IIpcConnection> ConnectAsync(string endpoint, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        {
+            throw new PlatformNotSupportedException("The named pipe transport requires Windows.");
+        }
+
+        return NamedPipeConnector.ConnectAsync(endpoint, _options, timeout, cancellationToken);
+    }
+
+    internal static string PipePath(string endpoint) => @"\\.\pipe\" + endpoint;
+}
+
+/// <summary>Extension methods to use <see cref="NamedPipeTransport"/>.</summary>
+public static class NamedPipeTransportExtensions
+{
+    /// <summary>Uses named pipes. The pipe name is the builder's endpoint.</summary>
+    public static IpcHostBuilder UseNamedPipes(this IpcHostBuilder builder, Action<NamedPipeTransportOptions>? configure = null)
+    {
+        if (builder is null)
+        {
+            throw new ArgumentNullException(nameof(builder));
+        }
+
+        return builder.UseTransport(new NamedPipeTransport(Configure(configure)));
+    }
+
+    /// <summary>Uses named pipes. The pipe name is the builder's endpoint.</summary>
+    public static IpcClientBuilder UseNamedPipes(this IpcClientBuilder builder, Action<NamedPipeTransportOptions>? configure = null)
+    {
+        if (builder is null)
+        {
+            throw new ArgumentNullException(nameof(builder));
+        }
+
+        return builder.UseTransport(new NamedPipeTransport(Configure(configure)));
+    }
+
+    private static NamedPipeTransportOptions Configure(Action<NamedPipeTransportOptions>? configure)
+    {
+        var options = new NamedPipeTransportOptions();
+        configure?.Invoke(options);
+        return options;
+    }
+}

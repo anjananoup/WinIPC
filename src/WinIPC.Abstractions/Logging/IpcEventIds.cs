@@ -1,0 +1,49 @@
+namespace WinIPC;
+
+/// <summary>Stable event IDs used in log entries, so that apps can filter or alert on them.</summary>
+public static class IpcEventIds
+{
+    /// <summary>A host started listening.</summary>
+    public const int HostStarted = 1000;
+    /// <summary>A host stopped.</summary>
+    public const int HostStopped = 1001;
+    /// <summary>A peer connected and completed the handshake.</summary>
+    public const int PeerConnected = 1002;
+    /// <summary>A peer disconnected.</summary>
+    public const int PeerDisconnected = 1003;
+    /// <summary>A connection was refused because the host has too many connections.</summary>
+    public const int ConnectionLimitReached = 1004;
+    /// <summary>Accepting a connection failed.</summary>
+    public const int AcceptFailed = 1005;
+    /// <summary>A client connected to a host.</summary>
+    public const int ClientConnected = 1006;
+
+    /// <summary>The handshake failed or was rejected.</summary>
+    public const int HandshakeFailed = 2000;
+    /// <summary>The handshake did not finish in time.</summary>
+    public const int HandshakeTimeout = 2001;
+
+    /// <summary>A frame broke the protocol rules; the connection was closed.</summary>
+    public const int ProtocolViolation = 3000;
+    /// <summary>A frame was larger than the allowed size; the connection was closed.</summary>
+    public const int FrameTooLarge = 3001;
+    /// <summary>The peer stopped responding to keep-alive pings.</summary>
+    public const int KeepAliveTimeout = 3002;
+
+    /// <summary>No handler is registered for a request action.</summary>
+    public const int RequestHandlerNotFound = 4000;
+    /// <summary>A request handler threw an exception.</summary>
+    public const int RequestHandlerFailed = 4001;
+    /// <summary>A request was refused because too many requests are running.</summary>
+    public const int RequestRejectedBusy = 4002;
+    /// <summary>A request timed out.</summary>
+    public const int RequestTimedOut = 4003;
+
+    /// <summary>No handler is registered for a command action.</summary>
+    public const int CommandHandlerNotFound = 5000;
+    /// <summary>A command handler threw an exception.</summary>
+    public const int CommandHandlerFailed = 5001;
+
+    /// <summary>The transport reported an error.</summary>
+    public const int TransportError = 6000;
+}

@@ -398,26 +398,35 @@ A Response payload starts with a 1-byte status (Success, Error, NotFound, Denied
 
 ## 11. Public API overview
 
+Implemented in Phase 1 (Request, Command, logging, named pipes, in-memory transport):
+
 ```csharp
-var host = new IpcHostBuilder("com.contoso.agent")
-    .UseNamedPipes()
-    .Security(SecurityPreset.PackagedApps("Contoso.Client_8wekyb3d8bbwe"))   // or .Security(s => ...)
-    .Logging(myLogger)
-    .Audit(myAuditSink)
-    .Defaults(d => { d.RequestTimeout = TimeSpan.FromSeconds(30); d.ChunkSize = 2 * 1024 * 1024; })
+IpcHost host = new IpcHostBuilder("com.contoso.agent")
+    .UseNamedPipes()                                   // baseline protections on by default
+    .UseLogger(myLogger)
+    .Configure(o => { o.AppName = "agent"; o.DefaultRequestTimeout = TimeSpan.FromSeconds(30); })
     .Build();
 
-host.Requests.Handle<PingReq, PingRes>("sys.ping", Ser.Ping, Ser.Pong, (req, ctx, ct) => new(new PingRes()));
-host.Commands.Handle<ShowWindow>("ui.show", Ser.ShowWindow, (cmd, ctx) => Show(cmd));
-host.Events.Topic("status", publish: Permission.HostOnly, subscribe: Permission.AnyAllowedApp);
-host.Streams.OnFile("doc.upload", decide: ctx => ctx.Accept(), completed: f => { });
-await host.StartAsync(ct);
+host.Requests.Handle("sys.ping", IpcSerializers.Utf8String, IpcSerializers.Utf8String,
+    (string text, IpcRequestContext ctx) => "pong: " + text);
+host.Commands.Handle("ui.show", IpcSerializers.Utf8String,
+    (string window, IpcCommandContext ctx) => Show(window));
+await host.StartAsync();
 
-var client = new IpcClientBuilder("com.contoso.agent")
-    .UseNamedPipes()
-    .Security(s => s.TrustedHosts(h => h.Publisher("AB12…")))
-    .Build();
-await client.ConnectAsync(ct);
+IpcClient client = new IpcClientBuilder("com.contoso.agent").UseNamedPipes().Build();
+await client.ConnectAsync();
+IpcResult<string> reply = await client.Requests.SendAsync("sys.ping", "hi",
+    IpcSerializers.Utf8String, IpcSerializers.Utf8String, timeout: TimeSpan.FromSeconds(5));
+await client.Commands.SendAsync("ui.show", "Settings", IpcSerializers.Utf8String, requireAck: true);
+```
+
+Planned for later phases (shape may change):
+
+```csharp
+    .Security(SecurityPreset.PackagedApps("Contoso.Client_8wekyb3d8bbwe"))   // Phase 2-3
+    .Audit(myAuditSink)                                                      // Phase 3
+host.Events.Topic("status", publish: Permission.HostOnly, subscribe: Permission.AnyAllowedApp);  // Phase 4
+host.Streams.OnFile("doc.upload", decide: ctx => ctx.Accept(), completed: f => { });             // Phase 5
 ```
 
 ---

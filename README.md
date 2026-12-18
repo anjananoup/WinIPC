@@ -1,10 +1,66 @@
 # WinIPC
 
-A secure, Native-AOT-friendly inter-process communication library for Windows, targeting .NET Standard 2.0.
+A secure, Native-AOT-friendly inter-process communication library for Windows, targeting .NET Standard 2.0 (plus net8.0).
 
-- Host and Client roles in one library
-- Four message types: Event (broadcast), Request (await a response with a timeout), Command (one-way) and Stream (file transfer handled by the library)
+- Host and Client roles in one library; both sides can send and handle messages
+- Four message types: **Request** (await a response with a timeout), **Command** (one-way), **Event** (broadcast) and **Stream** (file transfer handled by the library)
 - Security set by the caller: named-pipe defaults with a safe baseline, or allowlists of trusted apps (MSIX package family, publisher, signed executable) with verification of every message
-- Pluggable logging and security auditing
+- Pluggable logging (`IIpcLogger`) with no logging dependency
+- No reflection: works with Native AOT and trimming
 
-Status: design phase. See [docs/DESIGN.md](docs/DESIGN.md).
+See [docs/DESIGN.md](docs/DESIGN.md) for the full design.
+
+## Status
+
+Alpha. **Phase 1 is done**: framing, sessions, Request and Command, keep-alive, logging, the in-memory transport and the named pipe transport with baseline protections.
+Security settings, allowlists, Events and Streams arrive in Phases 2–5 (see the roadmap in the design doc).
+
+| Package | Contents |
+|---|---|
+| `WinIPC.Abstractions` | Contracts: logger, serializers, transports, results, contexts |
+| `WinIPC.Core` | Protocol, host, client, request and command dispatch, in-memory transport |
+| `WinIPC.Windows` | Named pipe transport (Windows only) |
+
+## Quick start
+
+```csharp
+using WinIPC;
+using WinIPC.Windows;
+
+// Host
+using IpcHost host = new IpcHostBuilder("com.contoso.agent")
+    .UseNamedPipes()
+    .Build();
+host.Requests.Handle("echo", IpcSerializers.Utf8String, IpcSerializers.Utf8String,
+    (string text, IpcRequestContext ctx) => $"echo: {text} (from pid {ctx.Sender.ProcessId})");
+await host.StartAsync();
+
+// Client (normally another process)
+using IpcClient client = new IpcClientBuilder("com.contoso.agent")
+    .UseNamedPipes()
+    .Build();
+await client.ConnectAsync();
+
+IpcResult<string> reply = await client.Requests.SendAsync("echo", "hello",
+    IpcSerializers.Utf8String, IpcSerializers.Utf8String, timeout: TimeSpan.FromSeconds(5));
+
+if (reply.IsSuccess)
+    Console.WriteLine(reply.Value);
+else
+    Console.WriteLine($"{reply.Status}: {reply.ErrorMessage}");   // Timeout, NotFound, Error, Busy, Disconnected...
+```
+
+Requests return an `IpcResult<T>` instead of throwing for timeouts, remote errors and disconnects.
+Handlers can throw `IpcHandlerException(code, message)` to send a specific error back.
+Use your own `IIpcSerializer<T>` (for example source-generated System.Text.Json or Protobuf) for message types.
+
+## Build and test
+
+```
+dotnet build WinIPC.sln
+dotnet test WinIPC.sln
+dotnet run --project samples/WinIPC.Samples.Echo -- demo
+```
+
+Named pipe tests and .NET Framework 4.8 tests run on Windows only; CI runs them on `windows-latest`.
+CI also publishes the sample with Native AOT, with trim and AOT warnings treated as errors.

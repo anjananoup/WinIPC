@@ -1,0 +1,972 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+using System.Threading.Channels;
+using System.Threading.Tasks;
+using WinIPC.Internal;
+using WinIPC.Protocol;
+
+namespace WinIPC.Sessions;
+
+/// <summary>
+/// One connection after the handshake. Runs four loops: read, write, command dispatch and keep-alive.
+/// Outgoing frames go through two queues: an unbounded control queue (pings, cancels, responses, acks; bounded in
+/// practice by the protocol) and a bounded queue for requests and commands sent by the app, which gives backpressure.
+/// </summary>
+#pragma warning disable CA1001 // _lifetime and _requestSlots are deliberately never disposed: late callbacks may still touch them after close.
+internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSender
+#pragma warning restore CA1001
+{
+    /// <summary>Allowance on top of MaxMessageSize for protocol data in result payloads (status, error code, message).</summary>
+    private const int ResultOverhead = 4096;
+    private const int HandshakeMaxPayload = 1024;
+
+    private static long s_nextId;
+
+    private readonly IIpcConnection _connection;
+    private readonly Stream _stream;
+    private readonly IpcOptions _options;
+    private readonly IIpcLogger _logger;
+    private readonly IpcRequestHandlers _requestHandlers;
+    private readonly IpcCommandHandlers _commandHandlers;
+    private readonly Channel<OutgoingFrame> _controlQueue;
+    private readonly Channel<OutgoingFrame> _normalQueue;
+    private readonly Channel<QueuedCommand> _commandQueue;
+    private readonly ConcurrentDictionary<long, TaskCompletionSource<Frame>> _pending = new();
+    private readonly ConcurrentDictionary<long, InboundRequest> _inbound = new();
+    private readonly SemaphoreSlim _requestSlots;
+    private readonly CancellationTokenSource _lifetime = new();
+    private readonly byte[] _headerBuffer = new byte[FrameCodec.HeaderSize];
+
+    private long _nextCorrelationId;
+    private long _sendSequence;
+    private long _receiveSequence;
+    private long _lastReceivedMs;
+    private long _lastSentMs;
+    private int _peerMaxMessageSize;
+    private int _closed;
+    private int _started;
+
+    public IpcSession(IIpcConnection connection, IpcOptions options, IpcRequestHandlers requestHandlers, IpcCommandHandlers commandHandlers)
+    {
+        _connection = connection;
+        _stream = connection.Stream;
+        _options = options;
+        _logger = options.Logger;
+        _requestHandlers = requestHandlers;
+        _commandHandlers = commandHandlers;
+        _requestSlots = new SemaphoreSlim(options.MaxConcurrentRequests, options.MaxConcurrentRequests);
+        _controlQueue = Channel.CreateUnbounded<OutgoingFrame>(new UnboundedChannelOptions { SingleReader = true });
+        _normalQueue = Channel.CreateBounded<OutgoingFrame>(new BoundedChannelOptions(options.MaxQueuedOutgoingFrames)
+        {
+            SingleReader = true,
+            FullMode = BoundedChannelFullMode.Wait,
+        });
+        _commandQueue = Channel.CreateBounded<QueuedCommand>(new BoundedChannelOptions(options.MaxQueuedCommands)
+        {
+            SingleReader = true,
+            SingleWriter = true,
+            FullMode = BoundedChannelFullMode.Wait,
+        });
+        Id = Interlocked.Increment(ref s_nextId);
+        Peer = connection.Peer;
+    }
+
+    public long Id { get; }
+
+    public IpcPeerInfo Peer { get; }
+
+    public string PeerAppName { get; private set; } = string.Empty;
+
+    public bool IsConnected => Volatile.Read(ref _closed) == 0 && Volatile.Read(ref _started) == 1;
+
+    public IIpcRequestSender Requests => this;
+
+    public IIpcCommandSender Commands => this;
+
+    public event EventHandler<IpcDisconnectedEventArgs>? Disconnected;
+
+    // ---------------------------------------------------------------- handshake
+
+    /// <summary>Client side: sends Hello and waits for HelloAck.</summary>
+    public async Task ClientHandshakeAsync(CancellationToken cancellationToken)
+    {
+        await RunHandshakeAsync(
+            async token =>
+            {
+                await WriteDirectAsync(FrameKind.Hello, Handshake.EncodeHello(_options.MaxMessageSize, 0, _options.AppName), token).ConfigureAwait(false);
+                Frame frame = await ReadHandshakeFrameAsync(FrameKind.HelloAck, token).ConfigureAwait(false);
+                HandshakeMessage ack = Handshake.Decode(frame.Payload, FrameKind.HelloAck);
+                if (ack.First != 1)
+                {
+                    throw new IpcHandshakeException("The host rejected the connection: " + ack.Text);
+                }
+
+                _peerMaxMessageSize = ack.MaxMessageSize;
+                PeerAppName = ack.Text;
+            },
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Host side: waits for Hello and answers with HelloAck. Rejects when <paramref name="rejectReason"/> is set.</summary>
+    public async Task HostHandshakeAsync(string? rejectReason, CancellationToken cancellationToken)
+    {
+        await RunHandshakeAsync(
+            async token =>
+            {
+                Frame frame = await ReadHandshakeFrameAsync(FrameKind.Hello, token).ConfigureAwait(false);
+                HandshakeMessage hello = Handshake.Decode(frame.Payload, FrameKind.Hello);
+                PeerAppName = hello.Text;
+
+                string? reason = rejectReason;
+                if (reason is null && hello.First != FrameCodec.ProtocolVersion)
+                {
+                    reason = $"Unsupported protocol version {hello.First}; the host supports version {FrameCodec.ProtocolVersion}.";
+                }
+
+                if (reason is not null)
+                {
+                    await WriteDirectAsync(FrameKind.HelloAck, Handshake.EncodeHelloAck(false, _options.MaxMessageSize, 0, reason), token).ConfigureAwait(false);
+                    throw new IpcHandshakeException("Rejected the client: " + reason);
+                }
+
+                _peerMaxMessageSize = hello.MaxMessageSize;
+                await WriteDirectAsync(FrameKind.HelloAck, Handshake.EncodeHelloAck(true, _options.MaxMessageSize, 0, _options.AppName), token).ConfigureAwait(false);
+            },
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task RunHandshakeAsync(Func<CancellationToken, Task> body, CancellationToken cancellationToken)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(_options.HandshakeTimeout);
+
+        // Some transports ignore cancellation of pending reads (pipes on .NET Framework); disposing ends them.
+        using CancellationTokenRegistration abort = timeout.Token.Register(static state => ((IIpcConnection)state!).Dispose(), _connection);
+        try
+        {
+            await body(timeout.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested && ex is not IpcHandshakeException)
+        {
+            _logger.Write(IpcLogLevel.Warning, IpcEventIds.HandshakeTimeout, $"Handshake with {Peer} did not finish within {_options.HandshakeTimeout}.");
+            throw new IpcHandshakeException($"The handshake did not finish within {_options.HandshakeTimeout}.", ex);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (IpcHandshakeException ex)
+        {
+            _logger.Write(IpcLogLevel.Warning, IpcEventIds.HandshakeFailed, $"Handshake with {Peer} failed: {ex.Message}");
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or IpcProtocolViolationException or InvalidOperationException)
+        {
+            _logger.Write(IpcLogLevel.Warning, IpcEventIds.HandshakeFailed, $"Handshake with {Peer} failed: {ex.Message}", ex);
+            throw new IpcHandshakeException("The handshake failed: " + ex.Message, ex);
+        }
+    }
+
+    private async Task<Frame> ReadHandshakeFrameAsync(FrameKind expected, CancellationToken cancellationToken)
+    {
+        Frame? frame = await FrameCodec.ReadAsync(_stream, _headerBuffer, HandshakeMaxPayload, cancellationToken).ConfigureAwait(false)
+            ?? throw new IpcHandshakeException("The peer closed the connection during the handshake.");
+        ValidateSequence(frame);
+        if (frame.Kind != expected)
+        {
+            throw new IpcProtocolViolationException($"Expected {expected} during the handshake but received {frame.Kind}.");
+        }
+
+        return frame;
+    }
+
+    private async Task WriteDirectAsync(FrameKind kind, byte[] payload, CancellationToken cancellationToken)
+    {
+        byte[] bytes = FrameCodec.Encode(kind, FrameFlags.None, ++_sendSequence, 0, 0, null, payload);
+        await _stream.WriteAsync(bytes, 0, bytes.Length, cancellationToken).ConfigureAwait(false);
+        await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    // ---------------------------------------------------------------- lifetime
+
+    /// <summary>Starts the loops. Call once, after a successful handshake.</summary>
+    public void Start()
+    {
+        if (Interlocked.Exchange(ref _started, 1) == 1)
+        {
+            throw new InvalidOperationException("The session has already started.");
+        }
+
+        long now = MonotonicClock.NowMs;
+        Volatile.Write(ref _lastReceivedMs, now);
+        Volatile.Write(ref _lastSentMs, now);
+        _ = Task.Run(ReadLoopAsync);
+        _ = Task.Run(WriteLoopAsync);
+        _ = Task.Run(CommandLoopAsync);
+        _ = Task.Run(KeepAliveLoopAsync);
+    }
+
+    public async Task CloseAsync()
+    {
+        if (Volatile.Read(ref _closed) == 1)
+        {
+            return;
+        }
+
+        if (Volatile.Read(ref _started) == 1)
+        {
+            var goodbye = new OutgoingFrame(FrameKind.Goodbye, trackWrite: true);
+            if (_controlQueue.Writer.TryWrite(goodbye))
+            {
+                await Task.WhenAny(goodbye.Written!.Task, Task.Delay(1000)).ConfigureAwait(false);
+            }
+        }
+
+        Close(IpcDisconnectReason.LocalClose, null);
+    }
+
+    /// <summary>Closes without saying goodbye. Safe to call more than once.</summary>
+    public void Abort() => Close(IpcDisconnectReason.LocalClose, null);
+
+    private void Close(IpcDisconnectReason reason, Exception? error)
+    {
+        if (Interlocked.Exchange(ref _closed, 1) == 1)
+        {
+            return;
+        }
+
+        try
+        {
+            _lifetime.Cancel();
+        }
+#pragma warning disable CA1031 // Callbacks registered on the token must not stop the close.
+        catch
+        {
+        }
+#pragma warning restore CA1031
+
+        _controlQueue.Writer.TryComplete();
+        _normalQueue.Writer.TryComplete();
+        _commandQueue.Writer.TryComplete();
+
+        try
+        {
+            _connection.Dispose();
+        }
+#pragma warning disable CA1031 // A failing transport must not stop the close.
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            _logger.Write(IpcLogLevel.Debug, IpcEventIds.TransportError, $"Disposing the connection to {Peer} failed.", ex);
+        }
+
+        foreach (KeyValuePair<long, TaskCompletionSource<Frame>> pending in _pending)
+        {
+            pending.Value.TrySetCanceled();
+        }
+
+        IpcLogLevel level = reason is IpcDisconnectReason.LocalClose or IpcDisconnectReason.RemoteClose ? IpcLogLevel.Information : IpcLogLevel.Warning;
+        _logger.Write(level, IpcEventIds.PeerDisconnected, $"Session {Id} with {Peer} closed: {reason}.", error);
+
+        EventHandler<IpcDisconnectedEventArgs>? handler = Disconnected;
+        if (handler is not null)
+        {
+            try
+            {
+                handler(this, new IpcDisconnectedEventArgs(this, reason, error));
+            }
+#pragma warning disable CA1031 // A failing event handler must not break the library.
+            catch (Exception ex)
+#pragma warning restore CA1031
+            {
+                _logger.Write(IpcLogLevel.Error, IpcEventIds.PeerDisconnected, "A Disconnected event handler threw an exception.", ex);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- loops
+
+    private async Task ReadLoopAsync()
+    {
+        IpcDisconnectReason reason = IpcDisconnectReason.RemoteClose;
+        Exception? error = null;
+        try
+        {
+            int maxPayload = _options.MaxMessageSize + ResultOverhead;
+            while (true)
+            {
+                Frame? frame = await FrameCodec.ReadAsync(_stream, _headerBuffer, maxPayload, _lifetime.Token).ConfigureAwait(false);
+                if (frame is null)
+                {
+                    break;
+                }
+
+                ValidateSequence(frame);
+                Volatile.Write(ref _lastReceivedMs, MonotonicClock.NowMs);
+                IpcDisconnectReason? stop = HandleFrame(frame);
+                if (stop is IpcDisconnectReason r)
+                {
+                    reason = r;
+                    break;
+                }
+            }
+        }
+        catch (IpcProtocolViolationException ex)
+        {
+            _logger.Write(IpcLogLevel.Warning, ex.EventId, $"Protocol violation by {Peer}: {ex.Message}");
+            reason = IpcDisconnectReason.ProtocolViolation;
+            error = ex;
+            await TrySendProtocolErrorAsync(ex.Message).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (Volatile.Read(ref _closed) == 1)
+        {
+            // The session is already closing; read errors are expected.
+            _ = ex;
+            return;
+        }
+#pragma warning disable CA1031 // Any transport failure ends the session.
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            reason = IpcDisconnectReason.TransportError;
+            error = ex;
+        }
+
+        Close(reason, error);
+    }
+
+    private IpcDisconnectReason? HandleFrame(Frame frame)
+    {
+        switch (frame.Kind)
+        {
+            case FrameKind.Ping:
+                _controlQueue.Writer.TryWrite(new OutgoingFrame(FrameKind.Pong));
+                return null;
+
+            case FrameKind.Pong:
+                return null;
+
+            case FrameKind.Goodbye:
+                return IpcDisconnectReason.RemoteClose;
+
+            case FrameKind.ProtocolError:
+                _logger.Write(IpcLogLevel.Warning, IpcEventIds.ProtocolViolation, $"{Peer} reported a protocol error and closed the session.");
+                return IpcDisconnectReason.ProtocolViolation;
+
+            case FrameKind.Request:
+                RequireAction(frame);
+                RequireCorrelationId(frame);
+                DispatchRequest(frame);
+                return null;
+
+            case FrameKind.Response:
+            case FrameKind.CommandAck:
+                RequireCorrelationId(frame);
+                if (_pending.TryRemove(frame.CorrelationId, out TaskCompletionSource<Frame>? waiter))
+                {
+                    waiter.TrySetResult(frame);
+                }
+                else
+                {
+                    _logger.Write(IpcLogLevel.Debug, IpcEventIds.RequestTimedOut, $"Ignored a late {frame.Kind} for id {frame.CorrelationId} from {Peer}.");
+                }
+
+                return null;
+
+            case FrameKind.Cancel:
+                RequireCorrelationId(frame);
+                if (_inbound.TryGetValue(frame.CorrelationId, out InboundRequest? inbound))
+                {
+                    inbound.CancelByPeer();
+                }
+
+                return null;
+
+            case FrameKind.Command:
+                RequireAction(frame);
+                RequireCorrelationId(frame);
+                DispatchCommand(frame);
+                return null;
+
+            default:
+                throw new IpcProtocolViolationException($"Unexpected {frame.Kind} frame after the handshake.");
+        }
+    }
+
+    private async Task WriteLoopAsync()
+    {
+        try
+        {
+            while (true)
+            {
+                if (_controlQueue.Reader.TryRead(out OutgoingFrame? frame) || _normalQueue.Reader.TryRead(out frame))
+                {
+                    await WriteFrameAsync(frame).ConfigureAwait(false);
+                    continue;
+                }
+
+                Task<bool> control = _controlQueue.Reader.WaitToReadAsync(_lifetime.Token).AsTask();
+                Task<bool> normal = _normalQueue.Reader.WaitToReadAsync(_lifetime.Token).AsTask();
+                await Task.WhenAny(control, normal).ConfigureAwait(false);
+                if (_lifetime.IsCancellationRequested || (IsCompletedFalse(control) && IsCompletedFalse(normal)))
+                {
+                    break;
+                }
+            }
+        }
+        catch (Exception ex) when (Volatile.Read(ref _closed) == 1)
+        {
+            _ = ex;
+        }
+#pragma warning disable CA1031 // Any write failure ends the session.
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            Close(IpcDisconnectReason.TransportError, ex);
+        }
+        finally
+        {
+            while (_controlQueue.Reader.TryRead(out OutgoingFrame? left) || _normalQueue.Reader.TryRead(out left))
+            {
+                left.Written?.TrySetResult(false);
+            }
+        }
+
+        static bool IsCompletedFalse(Task<bool> task) => task.Status == TaskStatus.RanToCompletion && !task.Result;
+    }
+
+    private async Task WriteFrameAsync(OutgoingFrame frame)
+    {
+        try
+        {
+            byte[] bytes = FrameCodec.Encode(frame.Kind, frame.Flags, ++_sendSequence, frame.CorrelationId, frame.TimeoutMs, frame.Action, frame.Payload);
+            await _stream.WriteAsync(bytes, 0, bytes.Length, _lifetime.Token).ConfigureAwait(false);
+            await _stream.FlushAsync(_lifetime.Token).ConfigureAwait(false);
+            Volatile.Write(ref _lastSentMs, MonotonicClock.NowMs);
+            frame.Written?.TrySetResult(true);
+        }
+        catch
+        {
+            frame.Written?.TrySetResult(false);
+            throw;
+        }
+    }
+
+    private async Task CommandLoopAsync()
+    {
+        try
+        {
+            while (await _commandQueue.Reader.WaitToReadAsync(_lifetime.Token).ConfigureAwait(false))
+            {
+                while (_commandQueue.Reader.TryRead(out QueuedCommand? command))
+                {
+                    await RunCommandAsync(command).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private async Task RunCommandAsync(QueuedCommand command)
+    {
+        var context = new IpcCommandContext(this, command.Frame.Action);
+        CancellationToken token = _lifetime.Token;
+        try
+        {
+            await HandlerInvoker.Run(
+                _options.HandlerSynchronizationContext,
+                async () =>
+                {
+                    await command.Entry.InvokeAsync(command.Frame.Payload, context, token).ConfigureAwait(false);
+                    return true;
+                }).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+#pragma warning disable CA1031 // Command handler failures are logged; there is nobody to report them to.
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            _logger.Write(IpcLogLevel.Error, IpcEventIds.CommandHandlerFailed, $"Command handler for '{command.Frame.Action}' failed.", ex);
+        }
+    }
+
+    private async Task KeepAliveLoopAsync()
+    {
+        TimeSpan interval = _options.KeepAliveInterval;
+        if (interval == TimeSpan.Zero)
+        {
+            return;
+        }
+
+        long intervalMs = Math.Max(1, (long)interval.TotalMilliseconds);
+        long deadAfterMs = intervalMs * _options.KeepAliveMissedLimit;
+        int tickMs = (int)Math.Max(10, Math.Min(intervalMs / 2, 1000));
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(tickMs, _lifetime.Token).ConfigureAwait(false);
+                long now = MonotonicClock.NowMs;
+                if (now - Volatile.Read(ref _lastReceivedMs) > deadAfterMs)
+                {
+                    _logger.Write(IpcLogLevel.Warning, IpcEventIds.KeepAliveTimeout, $"{Peer} sent nothing for {deadAfterMs} ms.");
+                    Close(IpcDisconnectReason.KeepAliveTimeout, null);
+                    return;
+                }
+
+                if (now - Volatile.Read(ref _lastSentMs) >= intervalMs)
+                {
+                    _controlQueue.Writer.TryWrite(new OutgoingFrame(FrameKind.Ping));
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    // ---------------------------------------------------------------- inbound requests and commands
+
+    private void DispatchRequest(Frame frame)
+    {
+        if (!_requestHandlers.TryGet(frame.Action, out RequestHandlerEntry? entry))
+        {
+            _logger.Write(IpcLogLevel.Debug, IpcEventIds.RequestHandlerNotFound, $"No request handler for '{frame.Action}' (from {Peer}).");
+            SendResult(FrameKind.Response, frame.CorrelationId, ResultCodec.EncodeFailure(IpcStatus.NotFound, IpcErrorCodes.None, $"No handler for action '{frame.Action}'."));
+            return;
+        }
+
+        if (!_requestSlots.Wait(0))
+        {
+            _logger.Write(IpcLogLevel.Warning, IpcEventIds.RequestRejectedBusy, $"Rejected '{frame.Action}' from {Peer}: {_options.MaxConcurrentRequests} requests already running.");
+            SendResult(FrameKind.Response, frame.CorrelationId, ResultCodec.EncodeFailure(IpcStatus.Busy, IpcErrorCodes.None, "Too many requests are running."));
+            return;
+        }
+
+        var inbound = new InboundRequest(CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token));
+        if (!_inbound.TryAdd(frame.CorrelationId, inbound))
+        {
+            inbound.Dispose();
+            _requestSlots.Release();
+            throw new IpcProtocolViolationException($"Duplicate request id {frame.CorrelationId}.");
+        }
+
+        TimeSpan? limit = entry.Timeout;
+        if (frame.TimeoutMs > 0)
+        {
+            TimeSpan callerDeadline = TimeSpan.FromMilliseconds(frame.TimeoutMs);
+            limit = limit is TimeSpan own && own < callerDeadline ? own : callerDeadline;
+        }
+
+        if (limit is TimeSpan l)
+        {
+            inbound.TimeoutAfter(l);
+        }
+
+        _ = RunRequestAsync(frame, entry, inbound);
+    }
+
+    private async Task RunRequestAsync(Frame frame, RequestHandlerEntry entry, InboundRequest inbound)
+    {
+        byte[] result;
+        try
+        {
+            var context = new IpcRequestContext(this, frame.Action, frame.CorrelationId);
+            CancellationToken token = inbound.Token;
+            byte[] body = await HandlerInvoker.Run(_options.HandlerSynchronizationContext, () => entry.InvokeAsync(frame.Payload, context, token)).ConfigureAwait(false);
+            if (body.Length > _peerMaxMessageSize)
+            {
+                _logger.Write(IpcLogLevel.Error, IpcEventIds.RequestHandlerFailed, $"Response to '{frame.Action}' is {body.Length} bytes; {Peer} accepts at most {_peerMaxMessageSize}.");
+                result = ResultCodec.EncodeFailure(IpcStatus.Error, IpcErrorCodes.SerializationFailed, "The response is larger than the caller accepts.");
+            }
+            else
+            {
+                result = ResultCodec.EncodeSuccess(body);
+            }
+        }
+        catch (OperationCanceledException) when (inbound.IsCancellationRequested)
+        {
+            if (_lifetime.IsCancellationRequested || inbound.CancelledByPeer)
+            {
+                return; // nobody is waiting for a response
+            }
+
+            _logger.Write(IpcLogLevel.Warning, IpcEventIds.RequestTimedOut, $"Handler for '{frame.Action}' did not finish in time.");
+            result = ResultCodec.EncodeFailure(IpcStatus.Timeout, IpcErrorCodes.None, "The handler did not finish in time.");
+        }
+        catch (IpcHandlerException ex)
+        {
+            result = ResultCodec.EncodeFailure(IpcStatus.Error, ex.ErrorCode, ex.Message);
+        }
+#pragma warning disable CA1031 // Handler failures are reported to the caller.
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            _logger.Write(IpcLogLevel.Error, IpcEventIds.RequestHandlerFailed, $"Request handler for '{frame.Action}' failed.", ex);
+            string message = _options.IncludeExceptionDetails ? ex.GetType().Name + ": " + ex.Message : "The request handler failed.";
+            result = ResultCodec.EncodeFailure(IpcStatus.Error, IpcErrorCodes.HandlerFailed, message);
+        }
+        finally
+        {
+            _inbound.TryRemove(frame.CorrelationId, out _);
+            inbound.Dispose();
+            _requestSlots.Release();
+        }
+
+        SendResult(FrameKind.Response, frame.CorrelationId, result);
+    }
+
+    private void DispatchCommand(Frame frame)
+    {
+        bool ack = frame.HasFlag(FrameFlags.AckRequired);
+        if (!_commandHandlers.TryGet(frame.Action, out CommandHandlerEntry? entry))
+        {
+            _logger.Write(IpcLogLevel.Debug, IpcEventIds.CommandHandlerNotFound, $"No command handler for '{frame.Action}' (from {Peer}).");
+            if (ack)
+            {
+                SendResult(FrameKind.CommandAck, frame.CorrelationId, ResultCodec.EncodeFailure(IpcStatus.NotFound, IpcErrorCodes.None, $"No handler for action '{frame.Action}'."));
+            }
+
+            return;
+        }
+
+        if (!_commandQueue.Writer.TryWrite(new QueuedCommand(frame, entry)))
+        {
+            _logger.Write(IpcLogLevel.Warning, IpcEventIds.CommandHandlerFailed, $"Dropped command '{frame.Action}' from {Peer}: {_options.MaxQueuedCommands} commands already queued.");
+            if (ack)
+            {
+                SendResult(FrameKind.CommandAck, frame.CorrelationId, ResultCodec.EncodeFailure(IpcStatus.Busy, IpcErrorCodes.None, "Too many commands are queued."));
+            }
+
+            return;
+        }
+
+        if (ack)
+        {
+            SendResult(FrameKind.CommandAck, frame.CorrelationId, ResultCodec.EncodeSuccess(Array.Empty<byte>()));
+        }
+    }
+
+    private void SendResult(FrameKind kind, long correlationId, byte[] payload)
+        => _controlQueue.Writer.TryWrite(new OutgoingFrame(kind, correlationId, payload));
+
+    private async Task TrySendProtocolErrorAsync(string message)
+    {
+        var frame = new OutgoingFrame(FrameKind.ProtocolError, trackWrite: true);
+        _ = message; // The reason stays in our log; the peer only learns that it broke the protocol.
+        if (_controlQueue.Writer.TryWrite(frame))
+        {
+            await Task.WhenAny(frame.Written!.Task, Task.Delay(200)).ConfigureAwait(false);
+        }
+    }
+
+    // ---------------------------------------------------------------- outbound requests and commands
+
+    async Task<IpcResult<TResponse>> IIpcRequestSender.SendAsync<TRequest, TResponse>(
+        string action,
+        TRequest request,
+        IIpcSerializer<TRequest> requestSerializer,
+        IIpcSerializer<TResponse> responseSerializer,
+        TimeSpan? timeout,
+        CancellationToken cancellationToken)
+    {
+        byte[] actionBytes = FrameCodec.EncodeAction(action);
+        if (requestSerializer is null)
+        {
+            throw new ArgumentNullException(nameof(requestSerializer));
+        }
+
+        if (responseSerializer is null)
+        {
+            throw new ArgumentNullException(nameof(responseSerializer));
+        }
+
+        TimeSpan effective = timeout ?? (_options.ActionTimeouts.TryGetValue(action, out TimeSpan perAction) ? perAction : _options.DefaultRequestTimeout);
+        IpcOptions.RequirePositive(effective, nameof(timeout));
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (!IsConnected)
+        {
+            return IpcResult<TResponse>.Failure(IpcStatus.Disconnected, IpcErrorCodes.None, "The session is closed.");
+        }
+
+        byte[] payload = requestSerializer.Serialize(request);
+        EnsureSendable(payload.Length);
+
+        Exchange exchange = await SendAndWaitAsync(FrameKind.Request, FrameFlags.None, actionBytes, payload, effective, cancellationToken).ConfigureAwait(false);
+        if (exchange.Response is null)
+        {
+            if (exchange.Status == IpcStatus.Timeout)
+            {
+                _logger.Write(IpcLogLevel.Warning, IpcEventIds.RequestTimedOut, $"Request '{action}' to {Peer} timed out after {effective}.");
+            }
+
+            return IpcResult<TResponse>.Failure(exchange.Status, IpcErrorCodes.None, exchange.Message);
+        }
+
+        if (!TryDecodeResult(exchange.Response, out DecodedResult result))
+        {
+            return IpcResult<TResponse>.Failure(IpcStatus.Disconnected, IpcErrorCodes.None, "The peer sent an invalid response and the session was closed.");
+        }
+
+        if (result.Status != IpcStatus.Success)
+        {
+            return IpcResult<TResponse>.Failure(result.Status, result.ErrorCode, result.Message);
+        }
+
+        try
+        {
+            return IpcResult<TResponse>.Success(responseSerializer.Deserialize(result.Body.AsSpan()));
+        }
+#pragma warning disable CA1031 // Any serializer failure becomes an error result.
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            return IpcResult<TResponse>.Failure(IpcStatus.Error, IpcErrorCodes.InvalidPayload, "The response could not be deserialized.");
+        }
+    }
+
+    async Task<IpcResult> IIpcCommandSender.SendAsync<T>(string action, T message, IIpcSerializer<T> serializer, bool requireAck, CancellationToken cancellationToken)
+    {
+        byte[] actionBytes = FrameCodec.EncodeAction(action);
+        if (serializer is null)
+        {
+            throw new ArgumentNullException(nameof(serializer));
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!IsConnected)
+        {
+            return new IpcResult(IpcStatus.Disconnected, IpcErrorCodes.None, "The session is closed.");
+        }
+
+        byte[] payload = serializer.Serialize(message);
+        EnsureSendable(payload.Length);
+
+        if (requireAck)
+        {
+            TimeSpan timeout = _options.ActionTimeouts.TryGetValue(action, out TimeSpan perAction) ? perAction : _options.DefaultRequestTimeout;
+            Exchange exchange = await SendAndWaitAsync(FrameKind.Command, FrameFlags.AckRequired, actionBytes, payload, timeout, cancellationToken).ConfigureAwait(false);
+            if (exchange.Response is null)
+            {
+                return new IpcResult(exchange.Status, IpcErrorCodes.None, exchange.Message);
+            }
+
+            if (!TryDecodeResult(exchange.Response, out DecodedResult result))
+            {
+                return new IpcResult(IpcStatus.Disconnected, IpcErrorCodes.None, "The peer sent an invalid acknowledgement and the session was closed.");
+            }
+
+            return new IpcResult(result.Status, result.ErrorCode, result.Message);
+        }
+
+        long id = Interlocked.Increment(ref _nextCorrelationId);
+        var frame = new OutgoingFrame(FrameKind.Command, id, payload, actionBytes, trackWrite: true);
+        if (!await EnqueueAsync(frame, cancellationToken).ConfigureAwait(false))
+        {
+            return new IpcResult(IpcStatus.Disconnected, IpcErrorCodes.None, "The session is closed.");
+        }
+
+        bool written = await frame.Written!.Task.WaitWithCancellationAsync(cancellationToken).ConfigureAwait(false);
+        return written ? IpcResult.Success : new IpcResult(IpcStatus.Disconnected, IpcErrorCodes.None, "The session closed before the command was sent.");
+    }
+
+    private async Task<Exchange> SendAndWaitAsync(FrameKind kind, FrameFlags flags, byte[] action, byte[] payload, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        long id = Interlocked.Increment(ref _nextCorrelationId);
+        var waiter = new TaskCompletionSource<Frame>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pending[id] = waiter;
+
+        using var timeoutSource = new CancellationTokenSource(timeout);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutSource.Token, _lifetime.Token);
+        try
+        {
+            uint timeoutMs = (uint)Math.Min(uint.MaxValue, Math.Ceiling(timeout.TotalMilliseconds));
+            var frame = new OutgoingFrame(kind, id, payload, action, flags, kind == FrameKind.Request ? timeoutMs : 0);
+            if (!await EnqueueAsync(frame, linked.Token).ConfigureAwait(false))
+            {
+                return new Exchange(null, IpcStatus.Disconnected, "The session is closed.");
+            }
+
+            using (linked.Token.Register(static state => ((TaskCompletionSource<Frame>)state!).TrySetCanceled(), waiter))
+            {
+                Frame response = await waiter.Task.ConfigureAwait(false);
+                return new Exchange(response, IpcStatus.Success, string.Empty);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                SendCancel(kind, id);
+                throw new OperationCanceledException("The operation was cancelled.", cancellationToken);
+            }
+
+            if (timeoutSource.IsCancellationRequested && !_lifetime.IsCancellationRequested)
+            {
+                SendCancel(kind, id);
+                return new Exchange(null, IpcStatus.Timeout, $"No answer within {timeout}.");
+            }
+
+            return new Exchange(null, IpcStatus.Disconnected, "The session closed before the answer arrived.");
+        }
+        finally
+        {
+            _pending.TryRemove(id, out _);
+        }
+    }
+
+    private void SendCancel(FrameKind kind, long id)
+    {
+        if (kind == FrameKind.Request)
+        {
+            _controlQueue.Writer.TryWrite(new OutgoingFrame(FrameKind.Cancel, id));
+        }
+    }
+
+    private async Task<bool> EnqueueAsync(OutgoingFrame frame, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _normalQueue.Writer.WriteAsync(frame, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (ChannelClosedException)
+        {
+            return false;
+        }
+    }
+
+    private bool TryDecodeResult(Frame frame, out DecodedResult result)
+    {
+        try
+        {
+            result = ResultCodec.Decode(frame.Payload);
+            return true;
+        }
+        catch (IpcProtocolViolationException ex)
+        {
+            _logger.Write(IpcLogLevel.Warning, ex.EventId, $"Protocol violation by {Peer}: {ex.Message}");
+            Close(IpcDisconnectReason.ProtocolViolation, ex);
+            result = default;
+            return false;
+        }
+    }
+
+    private void EnsureSendable(int length)
+    {
+        if (length > _peerMaxMessageSize)
+        {
+            throw new IpcException($"The message is {length} bytes, but {Peer} accepts at most {_peerMaxMessageSize} bytes. Use a Stream for large data.");
+        }
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private void ValidateSequence(Frame frame)
+    {
+        long expected = _receiveSequence + 1;
+        if (frame.Sequence != expected)
+        {
+            throw new IpcProtocolViolationException($"Out-of-order frame: expected sequence {expected}, received {frame.Sequence}.");
+        }
+
+        _receiveSequence = expected;
+    }
+
+    private static void RequireAction(Frame frame)
+    {
+        if (frame.Action.Length == 0)
+        {
+            throw new IpcProtocolViolationException($"{frame.Kind} frame without an action name.");
+        }
+    }
+
+    private static void RequireCorrelationId(Frame frame)
+    {
+        if (frame.CorrelationId <= 0)
+        {
+            throw new IpcProtocolViolationException($"{frame.Kind} frame without a valid id.");
+        }
+    }
+
+    private readonly struct Exchange
+    {
+        public Exchange(Frame? response, IpcStatus status, string message)
+        {
+            Response = response;
+            Status = status;
+            Message = message;
+        }
+
+        public Frame? Response { get; }
+
+        public IpcStatus Status { get; }
+
+        public string Message { get; }
+    }
+
+    private sealed class QueuedCommand
+    {
+        public QueuedCommand(Frame frame, CommandHandlerEntry entry)
+        {
+            Frame = frame;
+            Entry = entry;
+        }
+
+        public Frame Frame { get; }
+
+        public CommandHandlerEntry Entry { get; }
+    }
+
+    private sealed class InboundRequest : IDisposable
+    {
+        private readonly CancellationTokenSource _source;
+        private int _cancelledByPeer;
+        private int _disposed;
+
+        public InboundRequest(CancellationTokenSource source)
+        {
+            _source = source;
+            Token = source.Token;
+        }
+
+        public CancellationToken Token { get; }
+
+        public bool IsCancellationRequested => Token.IsCancellationRequested;
+
+        public bool CancelledByPeer => Volatile.Read(ref _cancelledByPeer) == 1;
+
+        public void TimeoutAfter(TimeSpan delay) => _source.CancelAfter(delay);
+
+        public void CancelByPeer()
+        {
+            Volatile.Write(ref _cancelledByPeer, 1);
+            if (Volatile.Read(ref _disposed) == 0)
+            {
+                try
+                {
+                    _source.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                _source.Dispose();
+            }
+        }
+    }
+}
