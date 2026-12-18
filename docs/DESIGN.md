@@ -1,8 +1,16 @@
-# WinIPC: Design (rev 2)
+# WinIPC: Design (rev 3)
 
 WinIPC is a Windows inter-process communication library for **.NET Standard 2.0** (with a **net8.0** target for AOT analyzers).
-One library supports both the **Host** and the **Client** role, with request/response, fire-and-forget and **broadcast**.
-It is designed to feel like Android Intents and Binder, and its main focus is **security that the library user controls**.
+One library supports both the **Host** and the **Client** role, with four separate message types: **Event** (broadcast), **Request** (await a response with a timeout), **Command** (one-way) and **Stream** (file transfer).
+It is designed to feel like Android Intents and Binder, and the library user controls the security.
+
+### Changes since rev 2
+- **Removed shared memory** for large payloads. Large data goes over the pipe as chunked streams, and apps that really need shared memory can use secure handle passing (§9).
+- **Four message types are kept separate**, each with its own API, rules and limits (§6).
+- **2 MB chunks by default**, sent on a **separate stream connection** so that large files never delay other traffic (§7).
+- **The caller sets security.** The default is `NamedPipeDefault` plus a small baseline that is always on (§4).
+- **The library handles file transfer completely.** The sender gives the file name. The receiver picks the name and location, and never sees chunks (§8).
+- Added a **comparison with existing NuGet libraries** (§12).
 
 ---
 
@@ -10,24 +18,31 @@ It is designed to feel like Android Intents and Binder, and its main focus is **
 
 | Goals | Non-goals |
 |---|---|
-| Same API for any app model: WPF, WinForms, WinUI, console, Windows Service, MSIX | Cross-machine IPC (remote access is blocked on purpose) |
-| Native AOT safe: no reflection, no dynamic code | Linux or macOS support in v1 (the transport abstraction keeps it possible) |
+| Same API for any app model: WPF, WinForms, WinUI, console, Windows Service, MSIX | Cross-machine IPC |
+| Native AOT safe: no reflection, no dynamic code | Linux or macOS in v1 (the transport abstraction keeps it possible) |
 | Pluggable logging with no logging dependency | Being a general RPC framework like gRPC |
-| Fine-grained, user-configurable trust: who may connect, call or publish | Defending against a same-user attacker who already has code execution (see §5.8) |
-| Secure, fail-closed defaults | |
+| Security configured by the caller, with clear presets | Defending against a same-user attacker who already has code execution (§5.8) |
+| Separate, purpose-built message types | Shared memory transport |
 
-## 2. Transport choice (summary)
+## 2. Transport choice
 
-**Named pipes** are the core transport. The pipe and client handles are created through P/Invoke so the library has full control over the DACL, the flags and the SQOS.
-gRPC can't host from ns2.0. WCF and CoreWCF aren't AOT-safe. Window messages have no security and no data broadcast. Loopback TCP and mailslots have no access control.
-**Shared memory** is added later as a side channel for large payloads, and **URI activation** is used to launch a target app that isn't running.
+**Named pipes** are the only transport in v1. The pipe and client handles are created through P/Invoke so the library has full control over permissions, flags and the client's impersonation limit.
+
+Rejected options:
+- **gRPC:** heavy dependencies. GrpcDotNetNamedPipes shows it can host over pipes without ASP.NET Core, but its recent versions dropped netstandard2.0.
+- **WCF / CoreWCF:** not AOT-safe.
+- **Window messages:** no security and no data broadcast.
+- **Loopback TCP and mailslots:** no access control.
+- **Shared memory:** more attack surface, because the sender can change data while the receiver is checking it, and more complexity. Not needed when chunked pipe streams are used.
+
+**URI activation** is kept as an optional way to launch a target app that isn't running.
 
 ## 3. Solution layout
 
 ```
 src/
-  WinIPC.Abstractions        interfaces, identity model, policies, IIpcLogger (no dependencies)
-  WinIPC.Core                framing, protocol, session, dispatcher, broadcast hub
+  WinIPC.Abstractions        interfaces, identity model, security policy, IIpcLogger (no dependencies)
+  WinIPC.Core                framing, protocol, sessions, dispatcher, broadcast hub, stream engine
   WinIPC.Windows             P/Invoke: pipes, tokens, package identity, WinVerifyTrust, process info
   WinIPC.Serialization.Protobuf / .MessagePack / .SystemTextJson   (source-gen adapters)
   WinIPC.Logging.Extensions  Microsoft.Extensions.Logging adapter
@@ -35,229 +50,371 @@ src/
 tests/
   WinIPC.Tests               unit tests (in-memory transport)
   WinIPC.IntegrationTests    real pipes, Windows only
-  WinIPC.Fuzz                SharpFuzz harness for the frame parser and handshake
+  WinIPC.Fuzz                SharpFuzz harness for the frame parser, handshake and stream protocol
 samples/
-  Host.Console, Client.WinForms, Client.Packaged (MSIX), Host.Service, Aot.Client
+  Host.Console, Client.WinForms, Client.Packaged (MSIX), Host.Service, Aot.Client, FileTransfer
 ```
 
-TFMs are `netstandard2.0;net8.0`. On net8.0 the build sets `IsAotCompatible=true` and `IsTrimmable=true`, and a CI job publishes `samples/Aot.Client` with `PublishAot=true` and warnings treated as errors.
+TFMs are `netstandard2.0;net8.0`. On net8.0 the build sets `IsAotCompatible=true` and `IsTrimmable=true`, and CI publishes `samples/Aot.Client` with `PublishAot=true` and warnings treated as errors.
 
 ---
 
-## 4. Application identity: allowlists the library user controls
+## 4. Security configuration (set by the caller)
 
-### 4.1 Why "package ID" needs a broader model
-On Windows, the equivalent of an Android package name is the **MSIX Package Family Name (PFN)**, for example `Contoso.Agent_8wekyb3d8bbwe`.
-The PFN is trustworthy because the publisher hash inside it comes from the signing certificate, Windows checks the signature at install, and the install folder (`WindowsApps`) can't be written to.
-**Unpackaged Win32 apps have no PFN**, so the allowlist must also accept other kinds of identity. A sparse package or "package with external location" can give a Win32 app a PFN.
+### 4.1 Principle
+Hosts and clients each pass their own security settings. The library provides the building blocks and presets. **The default is `NamedPipeDefault`**, which behaves like a plain .NET named pipe, plus a small **baseline that is always on** (§4.3).
 
-### 4.2 The identity the library collects for every peer (`PeerIdentity`)
+### 4.2 Four independent settings
 
-| Field | Source (bound to the connection, never claimed by the client) |
+```csharp
+.Security(s => s
+    .PipeAccess(PipeAccess.NamedPipeDefault)    // default
+    .PeerValidation(PeerValidation.None)         // default: anyone the pipe ACL admits
+    .MessageIntegrity(MessageIntegrity.Hmac)     // default: on
+    .Handshake(HandshakeMode.OsIdentity))        // default
+```
+
+| Setting | Options | Default |
+|---|---|---|
+| **PipeAccess**: who may open the pipe (enforced by Windows) | `NamedPipeDefault` (OS default permissions), `CurrentUser`, `CurrentSession` (logon SID), `Sddl("…")`, presets `ServiceHost(...)`, `PackagedApps(...)` | `NamedPipeDefault` |
+| **PeerValidation**: which apps are accepted after connecting | `None`, `AllowedApps(rules…)` (§5.2), `Custom(IPeerValidator)` | `None` |
+| **MessageIntegrity**: checks on every frame | `None`, `Hmac` (HMAC-SHA256 plus sequence numbers), `HmacAndEncrypt` (AES-GCM, net8.0 only) | `Hmac` |
+| **Handshake**: how the peer proves itself | `OsIdentity`, `ParentChild`, `PinnedHostKey`, `PreSharedKey`, `Custom(IHandshakeAuthenticator)` | `OsIdentity` |
+
+Presets combine these for common situations:
+
+| Preset | PipeAccess | PeerValidation | Handshake |
+|---|---|---|---|
+| `SecurityPreset.Default` | NamedPipeDefault | None | OsIdentity |
+| `SecurityPreset.SameUserSession()` | CurrentSession | optional | OsIdentity |
+| `SecurityPreset.ServiceHost(allowedSids)` | ServiceHost | optional | OsIdentity |
+| `SecurityPreset.ParentChild()` | CurrentUser | the spawned process only | ParentChild |
+| `SecurityPreset.PackagedApps(pfns…)` | PackagedApps (package SID ACEs) | AllowedApps(pfns) | OsIdentity |
+
+### 4.3 Baseline protections (on in every mode)
+These cost nothing and never break a legitimate setup. Each can only be turned off by an explicit, clearly named option.
+
+| Protection | Why | Opt-out |
+|---|---|---|
+| `PIPE_REJECT_REMOTE_CLIENTS` | Plain named pipes accept network clients | `AllowRemoteClients = true` |
+| The client opens with `SECURITY_SQOS_PRESENT \| SECURITY_IDENTIFICATION` | The .NET client sends no impersonation limit by default, so the host could fully impersonate the client | `AllowHostImpersonation = true` |
+| Clients get no `FILE_CREATE_PIPE_INSTANCE` right when the library builds the permissions | Prevents a client from creating its own instances of the pipe and taking over connections | (only applies to the library-built modes) |
+| `FILE_FLAG_FIRST_PIPE_INSTANCE` on the host's first instance | Detects a process that took the pipe name first | `AllowSharedPipeName = true` |
+| Frame size limits, handshake deadline, strict protocol state machine | Protection against DoS and malformed input | Limits can be changed, not removed |
+
+**About `NamedPipeDefault`:** the OS default permissions give full control to SYSTEM, administrators and the creator, and **read access to Everyone and Anonymous**. That suits same-user apps. Service hosts with normal-user clients need `ServiceHost(...)` or `Sddl(...)`, because the default doesn't give other users write access. `Build()` warns about combinations that are likely to be wrong.
+
+### 4.4 Agreeing on settings
+During the handshake, the host and client exchange their security requirements (integrity mode, handshake mode, chunk size, protocol version). **If the requirements conflict, the connection fails with a clear `IpcSecurityMismatch` error.** The library never quietly falls back to weaker security.
+
+---
+
+## 5. Identity and message security (used when the caller turns it on)
+
+### 5.1 `PeerIdentity` (collected from the OS, never claimed by the client)
+
+| Field | Source |
 |---|---|
-| `ProcessId`, `ProcessStartTime` | `GetNamedPipeClientProcessId` plus `GetProcessTimes`. **PID + start time** is unique across PID reuse. |
-| `PackageFamilyName`, `PackageFullName`, `AppUserModelId` | From the **process token**: `GetPackageFamilyNameFromToken` / `GetApplicationUserModelIdFromToken` |
-| `IsAppContainer`, `AppContainerSid` | Token information |
-| `UserSid`, `LogonSid`, `SessionId` | Token and `GetNamedPipeClientSessionId` |
-| `IntegrityLevel`, `IsElevated` | Token |
-| `ImagePath`, `ImageSha256` | `QueryFullProcessImageName` on the **process handle that is kept open** |
+| `ProcessId`, `ProcessStartTime` | `GetNamedPipeClientProcessId` plus `GetProcessTimes`. PID plus start time is unique even when PIDs are reused. |
+| `PackageFamilyName`, `PackageFullName`, `AppUserModelId` | Process token (`GetPackageFamilyNameFromToken`, ...) |
+| `IsAppContainer`, `AppContainerSid` | Token |
+| `UserSid`, `LogonSid`, `SessionId`, `IntegrityLevel`, `IsElevated` | Token and `GetNamedPipeClientSessionId` |
+| `ImagePath`, `ImageSha256` | `QueryFullProcessImageName` on a **process handle that stays open** |
 | `Signer` (thumbprint, subject, chain validity) | `WinVerifyTrust` first, then the signer certificate |
 
-### 4.3 Allowlist rules (`AppRule`)
+Collecting the basic fields is always done because it's cheap. Signature and hash checks run only when a rule needs them, and results are cached by file ID and SHA-256.
+
+### 5.2 Allowed-app rules
 A peer is allowed if **any rule matches**. Inside a rule, **all conditions must hold**.
 
 ```csharp
-options.AllowedApps
-    .Package("Contoso.Agent_8wekyb3d8bbwe")                       // MSIX / sparse package
-    .Package("Contoso.Tools_*", publisherThumbprint: "AB12…")     // prefix + publisher pin
-    .Publisher(thumbprint: "AB12…")                               // any binary signed by this cert
-    .Executable(@"%ProgramFiles%\Contoso\tool.exe",               // unpackaged, pinned
-                sha256: "9F…", requireSigned: true)
-    .Custom("legacy", id => id.UserSid == myAdminSid && id.IsElevated); // escape hatch
+v.AllowedApps(a => a
+    .Package("Contoso.Agent_8wekyb3d8bbwe")                    // MSIX / sparse package
+    .Package("Contoso.Tools_*", publisherThumbprint: "AB12…")
+    .Publisher(thumbprint: "AB12…")                            // any binary signed by this cert
+    .Executable(@"%ProgramFiles%\Contoso\tool.exe", sha256: "9F…", requireSigned: true)
+    .Custom("legacy", id => id.UserSid == adminSid && id.IsElevated));
 ```
 
-Each rule can also require: same user, same session, minimum integrity level, elevated or not, AppContainer only, and an install location that only admins can write to.
+Optional conditions per rule: same user, same session, minimum integrity level, elevated, AppContainer only, and an install location that only admins can write to.
 
-### 4.4 Enforcement points
+Where the rules are enforced:
+1. **By Windows (pipe permissions):** when `PackagedApps` is used, the library derives each package's AppContainer SID and adds an ACE for it.
+2. **At connect time:** `PeerIdentity` is matched against the rules.
+3. **On every message:** §5.3.
+4. **Runtime revocation:** `UpdateAllowedApps(...)` re-checks live connections and drops peers that no longer match.
 
-1. **Kernel (pipe DACL)**: when a rule names a package that runs in an AppContainer, the library derives the package SID (`DeriveAppContainerSidFromAppContainerName`) and adds an ACE for it. Windows then refuses any other AppContainer before the library code runs.
-2. **Connect-time validation**: the full `PeerIdentity` is collected and matched against the rules. Failure closes the connection and writes an audit event.
-3. **Per-message validation**: see §5.
-4. **Runtime revocation**: `host.UpdateAllowedApps(...)` re-checks every live connection and drops peers that no longer match.
+**Clients check the host the same way** through `TrustedHosts(...)` with `GetNamedPipeServerProcessId`, and also the pipe owner SID when the host is a service.
 
-### 4.5 The client checks the host too
-Clients get the same allowlist model (`options.TrustedHosts`), checked through `GetNamedPipeServerProcessId`. When the host is a service, the client also checks the pipe owner SID. This defeats pipe squatting.
+### 5.3 Checking every message
+Trust is tied to the **connection and a session key**, never to a PID.
 
----
-
-## 5. Message security: checking that every message comes from the allowed app
-
-The concern is that an attacker could reuse or recreate a PID, or take over an existing connection, and send messages that look like they come from an allowed app.
-The defence is to **tie identity to the connection and to a session key**, never to a PID, and to check it on **every frame**.
-
-### 5.1 What can go wrong
-
-| Attack | How it works |
+| Defence | Mechanism |
 |---|---|
-| **PID reuse or recreate** | The allowed app exits, the attacker gets the same PID, and identity checks keyed only on PID pass |
-| **Handle theft** | A same-user process calls `DuplicateHandle` on the client's pipe handle, or inherits it, and writes frames on the already-authenticated connection |
-| **Client PID spoofing** | The client process-ID pipe attribute should be treated as a hint, not as proof |
-| **Replay or injection** | Recorded or forged frames are fed into the stream |
-| **Launching an allowed app as a stooge** | The attacker starts a real signed client and then drives it |
+| **No PID reuse** | The host keeps the peer's process handle open for the whole session and stores the fingerprint `{PID, StartTime, ImageSha256, PFN}` |
+| **Stolen handle detection** | Per message, the host checks `WaitForSingleObject(hProcess, 0)`. If the authenticated process has exited but frames keep arriving, someone else holds the handle: disconnect and raise `SecurityEvent.HandleHijackSuspected`. |
+| **Signed frames** | `HMAC-SHA256(sessionKey, seq ‖ header ‖ payload)`, truncated to 16 bytes, plus a sequence number per direction. A bad MAC, a replay or reordering ends the connection. |
+| **The host stamps the sender** | Clients can't set a "from" field. Handlers, event subscribers and file receivers get the verified `Sender`. |
+| **Permissions** | Named permissions granted to app rules and checked per action, topic and stream |
+| **Client hardening (opt-in)** | Pipe handles are non-inheritable. `ProcessHardening.Apply()` denies `DUP_HANDLE`, `VM_WRITE` and `CREATE_THREAD` to other processes, using an `OWNER RIGHTS` ACE. |
 
-### 5.2 Defence 1: hold the process, check its fingerprint
-- At connect, the host calls `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE)` and **keeps the handle for the whole session**. While the handle is open, Windows can't reuse that PID.
-- The host stores the fingerprint `{PID, StartTime, ImageSha256, PFN}`.
-- **Per message**: `WaitForSingleObject(hProcess, 0)`. If the authenticated process has **exited but frames keep arriving**, someone else holds the handle. The host drops the connection and raises `SecurityEvent.HandleHijackSuspected`.
-- On a configurable interval (and before high-privilege actions), the host re-checks the fingerprint.
-
-### 5.3 Defence 2: a session key and a MAC on every frame
-- The handshake (§5.4) creates a **per-connection session key** that only the verified peer knows.
-- **Every frame** carries `HMAC-SHA256(sessionKey, seq ‖ header ‖ payload)`, truncated to 16 bytes, plus a **monotonic sequence number** for each direction.
-- The receiver rejects a bad MAC, a sequence that repeats or goes backwards, or a frame older than its TTL. The connection is then **terminated, not resynced**.
-- A process that steals the pipe handle can't forge frames without the key. It would have to read the client's memory, which is the limit described in §5.8.
-- On net8.0 the library can optionally encrypt frames with AES-GCM using a key derived from the same secret.
-
-### 5.4 Handshake modes (configurable)
+### 5.4 Handshake modes
 
 | Mode | How the peer proves itself | Suits |
 |---|---|---|
-| `OsIdentity` | §4 checks only. The session key is random, generated by the host and sent over the pipe after the checks pass. This protects against later handle theft but not against a peer that was compromised before connecting. | Service host, simple setups |
-| `ParentChild` | The host starts the guest and passes a one-time secret through an **inherited handle**, not the command line or environment. | Host-owned helpers. This is the **strongest binding**. |
-| `PinnedHostKey` | The client verifies the host's ECDsa signature over the client's nonce and the handshake transcript. | Clients that must avoid fake hosts |
+| `OsIdentity` | OS identity only. After the checks pass, the host sends a random session key over the pipe. | Default; service hosts |
+| `ParentChild` | A one-time secret passed through an **inherited handle** to a process the host starts | Host-owned helper processes (strongest) |
+| `PinnedHostKey` | The client verifies the host's ECDsa signature over its nonce and the handshake transcript | Clients that must avoid fake hosts |
 | `PreSharedKey` | Mutual HMAC challenge with a key provisioned at install time | Several apps from one vendor |
-| `Custom` | `IHandshakeAuthenticator` supplied by the user | Anything else |
+| `Custom` | `IHandshakeAuthenticator` | Anything else |
 
-All modes use nonces from both sides, have a handshake deadline, use a strict state machine, negotiate the protocol version, and bind the transcript to the session key so that a downgrade can be detected.
+Every mode uses nonces from both sides, a deadline, the agreement step from §4.4, and binds the transcript to the session key.
 
-### 5.5 Defence 3: the host stamps the sender
-Clients **can't set a "from" field**. Every message delivered to a handler, and every relayed broadcast, carries a `Sender` (`PeerIdentity`) filled in by the host from the verified connection. This is the equivalent of Android's `getCallingPackage()`.
-Broadcast subscribers receive the originating app's identity as stamped by the host.
+### 5.5 Limits that apply to every design
+The Windows security boundary is **user plus integrity level**. Same-user code with injection rights can read a session key from memory.
+WinIPC makes this harder, detects it where possible, and limits the damage through permissions. For hard isolation, run the host as a service or elevated, or use AppContainer or MSIX clients.
 
-### 5.6 Defence 4: permissions per action and per topic
-This mirrors Android permissions. The host declares named permissions and grants them to app rules:
+---
+
+## 6. Message types
+
+| # | Type | Direction | Response | Connection | Used for |
+|---|---|---|---|---|---|
+| 1 | **Event** | Publisher → all subscribers (relayed by the host) | None | Primary | **Broadcast only** |
+| 2 | **Request** | Point to point | **Yes**, awaited with a timeout | Primary | Calls that need an answer |
+| 3 | **Command** | Point to point | None (optional delivery ack) | Primary | One-way instructions ("refresh", "show window") |
+| 4 | **Stream** | Point to point | Final result | **Stream connection** | Files and large data |
+| – | *Control* (internal) | Library only | – | Both | Handshake, ping, ack, cancel, flow control |
+
+The primary connection sends frames in priority order: **Control > Request/Response > Command > Event**.
+
+### 6.1 Event (broadcast)
+- Topic-based publish and subscribe. Subscribers receive the sender identity stamped by the host.
+- Permissions per topic for publishing and subscribing.
+- Per topic: optional **sticky** last value, and a slow-consumer policy (DropOldest, DropNewest or Disconnect).
+- Size limit, default **64 KB**. Larger data belongs in a Stream.
 
 ```csharp
-host.DefinePermission("contoso.permission.ADMIN", grantTo: r => r.Publisher("AB12…").RequireElevated());
-host.Handle<DeleteUser, Ack>("user.delete", ..., requires: "contoso.permission.ADMIN");
-host.Topic("events.status", publish: Permission.HostOnly, subscribe: Permission.AnyAllowedApp);
+host.Events.Topic("status", publish: Permission.HostOnly, subscribe: Permission.AnyAllowedApp, sticky: true);
+await host.Events.PublishAsync("status", status, Ser.Status);
+using var sub = await client.Events.SubscribeAsync("status", Ser.Status, (msg, sender) => { });
 ```
 
-### 5.7 Defence 5: client-side hardening helpers (opt-in)
-- Pipe handles are created **non-inheritable**.
-- `ProcessHardening.Apply()` tightens the client's own process DACL. It denies `PROCESS_DUP_HANDLE`, `PROCESS_VM_WRITE`, `PROCESS_VM_OPERATION` and `PROCESS_CREATE_THREAD` to other processes, and adds an `OWNER RIGHTS` ACE so that same-user code can't simply give itself the rights back through WRITE_DAC.
-- Optional process mitigation policies: signature policy, so that only Microsoft- or store-signed DLLs can load, and blocking of dynamic code.
+### 6.2 Request (async with a configurable timeout)
+- **Timeout priority:** per call > per action > global default (**30 s**). The library user sets all three.
+- The **deadline travels in the frame**, so the handler's `CancellationToken` fires at the deadline. When the caller cancels, a `Cancel` frame goes to the other side.
+- Outcomes are typed: `Success`, `Error(code, message)`, `Timeout`, `Denied`, `Disconnected`.
+- Limit on concurrent requests per peer.
+- Size limit per message: `MaxMessageSize`, default **4 MB**.
 
-### 5.8 What can't be defended (documented, not hidden)
-The Windows security boundary is **user + integrity level**. Code running as the same user at the same integrity level, with debug or injection rights, can read the session key from the client's memory.
-The design makes such attacks **harder and detectable** and limits the damage through per-action permissions.
-For strong isolation, **run the host as a service or elevated**, or use **AppContainer or MSIX clients**. Then the DACL, the owner SID and the integrity labels become hard OS boundaries.
+```csharp
+host.Requests.Handle<GetUser, User>("user.get", Ser.GetUser, Ser.User,
+    async (req, ctx, ct) => await repo.FindAsync(req.Id, ct),
+    timeout: TimeSpan.FromSeconds(10));
 
----
+var result = await client.Requests.SendAsync("user.get", new GetUser(42), Ser.GetUser, Ser.User,
+                                             timeout: TimeSpan.FromSeconds(5), ct);
+```
 
-## 6. Pipe hardening (unchanged from rev 1, summarised)
-- The pipe is created through `CreateNamedPipeW` with `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE` on the first instance, and message mode.
-- DACL: `D:P(D;;GA;;;NU)(A;;GA;;;<host>)(A;;0x0012019B;;;<client>)` plus package SIDs. Clients **never** get `FILE_CREATE_PIPE_INSTANCE`.
-- Mandatory label: Medium, no-write-up, by default. It can be configured.
-- The client opens the pipe through `CreateFileW` with access `0x0012019B` and `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, so the host can't impersonate the client.
-- Pipe names are scoped as `{appId}.{userSidHash}.{sessionId}`, or system-wide for service hosts.
+### 6.3 Command (one-way)
+- Point to point, no response. Optional `requireAck` confirms that the message arrived, not that it was handled.
+- It exists so that one-way messages aren't sent as Events, which would reach every subscriber, or as Requests with a dummy reply.
 
----
+```csharp
+await client.Commands.SendAsync("ui.show", new ShowWindow("Settings"), Ser.ShowWindow, requireAck: false);
+```
 
-## 7. Protocol
-
-### 7.1 Frame (v1)
-| Field | Bytes | Notes |
-|---|---|---|
-| Magic `WI` + Version | 2 + 1 | |
-| Kind | 1 | Hello, HelloAck, Auth, Request, Response, Error, Event, Subscribe, Unsubscribe, Ping, Pong, Chunk, Cancel, Goodbye |
-| Flags | 2 | Compressed, Chunked, Final, Encrypted, AckRequired |
-| Sequence | 8 | Per direction, monotonic |
-| CorrelationId | 8 | |
-| ActionId / TopicId | 4 | Interned during the handshake |
-| Timestamp / TTL | 4 + 2 | Messages expire |
-| PayloadLength | 4 | Checked against `MaxMessageSize` **before** allocation |
-| MAC | 16 | HMAC-SHA256 truncated, over all of the above plus the payload |
-
-### 7.2 Patterns
-Request/response (with deadlines and cancellation that reaches the other process), fire-and-forget, publish/subscribe, sticky broadcast, and streaming (`IAsyncEnumerable`).
-
-### 7.3 Delivery guarantees (configurable per action or topic)
-At-most-once is the default. At-least-once adds acks, retries and an **idempotency key**. Ordering is per connection and per topic.
+### 6.4 Stream
+See §7 for the transport and §8 for the file transfer API.
 
 ---
 
-## 8. Other features to include
+## 7. Stream transport
+
+### 7.1 Chunk size
+- **Default `ChunkSize` = 2 MB (2048 KB)**, configurable from 64 KB to 4 MB. During the handshake **the smaller value of the two sides wins**.
+- Chunks are taken from a **dedicated buffer pool** inside the library. `ArrayPool<byte>.Shared` on .NET Framework only pools arrays up to 1 MB, so 2 MB buffers would otherwise be allocated every time.
+- The stream connection's pipe buffers are sized to match the chunk size.
+
+### 7.2 Separate stream connection
+```
+Primary connection  : Control > Request/Response > Command > Event   (priority queue, small frames)
+Stream connection(s): 2 MB chunks only, opened when a stream starts
+```
+- A stream connection **joins the existing authenticated session** with the ticket `HMAC(sessionKey, "join" ‖ nonce)`. It must come from **the same process** as the primary connection (same PID and start time), otherwise it's rejected.
+- Large transfers never delay requests, heartbeats or broadcasts.
+- Limits: stream connections per peer (default 2), chunks in flight per stream (default 4, so 8 MB of memory), concurrent streams per peer.
+
+### 7.3 Protocol (internal; library users never see it)
+```
+Sender                                   Receiver
+StreamOpen {streamId, action, message,
+  fileName, totalSize, chunkSize,
+  chunkCount, sha256(total)}     ─────►  receiver's handler decides → Accept(path) / Reject(reason)
+                                 ◄─────  StreamAccept {resumeFromChunk}
+Chunk {streamId, index, offset, len}  ─►  (window of N chunks in flight)
+                                 ◄─────  StreamAck {upToIndex}
+…
+StreamEnd                        ─────►  verify SHA-256 → rename into place
+                                 ◄─────  StreamResult {Success | Error, optional response message}
+Either side: StreamCancel {reason}
+```
+- Every chunk carries the per-frame HMAC, which detects corruption and tampering. The SHA-256 of the whole file confirms the final result.
+- **Resume:** after a reconnect, the sender reopens with the same `streamId` and the receiver replies with `resumeFromChunk`.
+- `MaxMessageSize` doesn't apply to streams. They are limited by `MaxStreamSize` and the receiver's own limits.
+
+---
+
+## 8. File transfer API (the library handles everything)
+
+### 8.1 Principle
+The sender gives a file path and an optional message. **The library sends the file name.** The receiver's handler runs **once, before any data arrives**, and chooses the name and location, or rejects the file.
+**The receiver never sees chunks, buffers or offsets.** The library handles splitting, ordering, flow control, hashing, temp files, resume and cleanup.
+
+### 8.2 Sender
+
+```csharp
+StreamResult r = await client.Streams.SendFileAsync(
+    action:   "doc.upload",
+    filePath: @"C:\data\report.pdf",
+    message:  new UploadInfo { Folder = "Q4" }, Ser.UploadInfo,   // optional message
+    progress: new Progress<StreamProgress>(p => bar.Value = p.Percent),
+    ct);
+
+// Also from any Stream source (generated or in-memory data); the library still owns the chunking:
+await client.Streams.SendAsync("export.csv", sourceStream, fileName: "export.csv", ct: ct);
+```
+
+### 8.3 Receiver
+
+```csharp
+host.Streams.OnFile("doc.upload", Ser.UploadInfo, options =>
+{
+    options.MaxFileSize = 2L * 1024 * 1024 * 1024;
+    options.Overwrite   = OverwritePolicy.AutoRename;   // Fail | Overwrite | AutoRename
+},
+decide: ctx =>
+{
+    // ctx.FileName (cleaned up), ctx.TotalSize, ctx.Message, ctx.Sender
+    if (!IsAllowed(ctx.Sender)) return ctx.Reject("not permitted");
+    return ctx.Accept();                                                    // default folder, sender's name
+    // or ctx.Accept(Path.Combine(Inbox, ctx.Message.Folder, "renamed.pdf")); // own name and location
+    // or ctx.AcceptToStream(myStream);                                     // any Stream destination
+},
+completed: file =>   // ReceivedFile { Path, Size, Sha256, Sender, Duration }
+{
+    log.Info($"Received {file.Path} from {file.Sender.PackageFamilyName}");
+});
+```
+
+### 8.4 What the library guarantees
+- **The sender's file name is only a hint.** Folder parts (`..\..\`), drive letters, reserved names (`CON`, `NUL`, ...), invalid characters and alternate data streams are removed. A path chosen by the receiver is used as given.
+- The file is written as `<name>.partial`, the hash is checked, then it's **renamed into place**. Failed or cancelled transfers delete the partial file, unless it's kept for resume.
+- A disk-space check and the size limits run **before accepting**.
+- An overwrite policy: Fail, Overwrite or AutoRename (`report (1).pdf`).
+- Progress events and a completion callback on both sides.
+- Planned for v2: sending several files or a folder as one batch.
+
+---
+
+## 9. Other features
 
 | # | Feature | Why |
 |---|---|---|
-| 1 | **Action registry and implicit routing** (Android's implicit intents) | Apps register "I handle `contoso.action.OPEN_FILE`" in a per-user registration store. A client can send to an *action* without knowing the host, and the resolver picks a handler or lets the user choose. |
-| 2 | **Activation** | If the target isn't running, it can be started through URI protocol activation, a registered exe path, or an `IActivator` supplied by the user, and the message is queued until the target connects. |
-| 3 | **Secure handle passing** (Android's `ParcelFileDescriptor`) | Files, events and shared-memory sections are sent with `DuplicateHandle` into the verified peer process instead of sending paths. This avoids TOCTOU and confused-deputy problems. |
-| 4 | **Large payloads over shared memory** | MB to GB transfers without pushing them through the pipe |
-| 5 | **Peer validation hooks** | `OnPeerConnecting(PeerIdentity) → Accept/Reject` and the `IPeerValidator` chain let the user add custom checks such as license, tenant or version |
-| 6 | **Separate security audit sink** | `ISecurityAuditSink` is kept apart from debug logging: auth failures, hijack suspicions, revocations, rate limits |
-| 7 | **Logging** | `IIpcLogger` with event IDs, levels and payload redaction by default, plus an MEL adapter package |
-| 8 | **Metrics and tracing hooks** | `IIpcMetrics` callbacks (connections, latency, bytes, drops) and a W3C `traceparent` in the frame headers, all without a dependency |
-| 9 | **Quotas and rate limits per identity** | Messages per second, bytes per second, concurrent requests, subscriptions, per rule |
-| 10 | **Slow-consumer policy** | DropOldest, DropNewest or Disconnect, per topic |
-| 11 | **Lifecycle events** | PeerConnected, PeerDisconnected, PeerRevoked, HostRestarted (each host start gets an epoch or instance ID) |
-| 12 | **Threading control** | Handlers can run on the UI `SynchronizationContext` (WPF or WinForms) or on the thread pool, with a configurable degree of concurrency |
-| 13 | **Contract versioning** | Protocol version, capability flags, and a version per action, so old and new apps can work together |
-| 14 | **In-memory transport** | Unit testing without real pipes, and sample code |
-| 15 | **Broker mode** | A system-wide bus with no dedicated host: a named mutex elects a broker, and another process takes over if it fails |
-| 16 | **Signature verification cache** | Keyed by file ID plus SHA-256 so that reconnects stay cheap. It is invalidated when the file changes. |
-| 17 | **Configuration validation** | `Build()` fails on insecure or contradictory options, for example an empty allowlist on a system-wide pipe. Defaults fail closed. |
-| 18 | **Security presets** | `SameUserSession()`, `ServiceHost()`, `ParentChild()`, `PackagedApps(pfns…)`, `Custom()` |
+| 1 | **Action registry and implicit routing** | Like Android's implicit intents: apps register which actions they handle, and a client sends to an action without knowing the host |
+| 2 | **Activation** | Start the target through URI protocol activation, a registered exe or a custom `IActivator`, and queue messages until it connects |
+| 3 | **Secure handle passing** | Send file, event or shared-memory handles with `DuplicateHandle` into a verified peer. This covers rare zero-copy needs without a shared-memory transport. |
+| 4 | **Peer validation hooks** | `OnPeerConnecting(PeerIdentity) → Accept/Reject` |
+| 5 | **Security audit sink** | `ISecurityAuditSink`, kept apart from debug logging |
+| 6 | **Logging** | `IIpcLogger` with event IDs and payload redaction by default, plus an MEL adapter |
+| 7 | **Metrics and tracing hooks** | `IIpcMetrics` callbacks and a W3C `traceparent` in the frame header |
+| 8 | **Quotas and rate limits** | Per identity, per message type |
+| 9 | **Lifecycle events** | PeerConnected, PeerDisconnected, PeerRevoked, HostRestarted (each host start gets an epoch) |
+| 10 | **Threading control** | Handlers can run on the UI `SynchronizationContext` or the thread pool, with configurable concurrency |
+| 11 | **Contract versioning** | Protocol version, capability flags and a version per action |
+| 12 | **In-memory transport** | Unit testing and samples |
+| 13 | **Broker mode** | A system-wide bus with no dedicated host: a named mutex elects a broker, and another process takes over if it fails |
+| 14 | **Configuration validation** | `Build()` reports contradictory or likely-wrong settings |
+
+### 9.1 Logging interface
+```csharp
+public interface IIpcLogger
+{
+    bool IsEnabled(IpcLogLevel level);
+    void Log(IpcLogLevel level, int eventId, string message, Exception? exception = null);
+}
+```
+The default is `NullIpcLogger`, so there's no dependency. Payload contents are never logged unless the caller turns that on.
 
 ---
 
-## 9. Public API sketch
+## 10. Frame format (v1)
+
+| Field | Bytes | Notes |
+|---|---|---|
+| Magic `WI` + Version | 2 + 1 | |
+| Kind | 1 | Control: Hello, HelloAck, Auth, Ping, Pong, Ack, Cancel, Goodbye, Error. Event: Publish, Subscribe, Unsubscribe. Request: Request, Response. Command: Command. Stream: StreamOpen, StreamAccept, StreamReject, Chunk, StreamAck, StreamEnd, StreamResult, StreamCancel. |
+| Flags | 2 | Compressed, Final, Encrypted, AckRequired |
+| Sequence | 8 | Per direction, monotonic |
+| CorrelationId / StreamId | 8 | |
+| ActionId / TopicId | 4 | Interned during the handshake |
+| Deadline / TTL | 4 + 2 | |
+| PayloadLength | 4 | Checked against the limit for that message type **before** allocation |
+| MAC | 16 | Present when `MessageIntegrity` is not `None` |
+
+---
+
+## 11. Public API overview
 
 ```csharp
 var host = new IpcHostBuilder("com.contoso.agent")
-    .UseNamedPipes(p => p.Scope = PipeScope.CurrentSession)
-    .Security(s => s
-        .Handshake(HandshakeMode.OsIdentity)
-        .AllowedApps(a => a
-            .Package("Contoso.Client_8wekyb3d8bbwe")
-            .Executable(@"%ProgramFiles%\Contoso\cli.exe", requireSigned: true))
-        .PerMessageMac(true)
-        .ProcessLivenessCheck(true)
-        .RateLimit(perApp: 200, perSecond: true))
+    .UseNamedPipes()
+    .Security(SecurityPreset.PackagedApps("Contoso.Client_8wekyb3d8bbwe"))   // or .Security(s => ...)
     .Logging(myLogger)
     .Audit(myAuditSink)
-    .DefinePermission("contoso.ADMIN", r => r.Publisher("AB12…"))
-    .Handle<PingReq, PingRes>("sys.ping", Serializers.Ping, async (req, ctx, ct) =>
-    {
-        ctx.Sender.PackageFamilyName; // host-stamped, trusted
-        return new PingRes();
-    })
-    .Topic("events.status", publish: Permission.HostOnly, subscribe: Permission.AnyAllowedApp)
+    .Defaults(d => { d.RequestTimeout = TimeSpan.FromSeconds(30); d.ChunkSize = 2 * 1024 * 1024; })
     .Build();
 
+host.Requests.Handle<PingReq, PingRes>("sys.ping", Ser.Ping, Ser.Pong, (req, ctx, ct) => new(new PingRes()));
+host.Commands.Handle<ShowWindow>("ui.show", Ser.ShowWindow, (cmd, ctx) => Show(cmd));
+host.Events.Topic("status", publish: Permission.HostOnly, subscribe: Permission.AnyAllowedApp);
+host.Streams.OnFile("doc.upload", decide: ctx => ctx.Accept(), completed: f => { });
 await host.StartAsync(ct);
 
 var client = new IpcClientBuilder("com.contoso.agent")
     .UseNamedPipes()
-    .Security(s => s.TrustedHosts(h => h.Publisher("AB12…")).HardenProcess())
+    .Security(s => s.TrustedHosts(h => h.Publisher("AB12…")))
     .Build();
 await client.ConnectAsync(ct);
-var res = await client.RequestAsync("sys.ping", new PingReq(), Serializers.Ping, ct);
-using var sub = await client.SubscribeAsync("events.status", Serializers.Status, (msg, sender) => { });
 ```
 
 ---
 
-## 10. Roadmap
+## 12. Existing NuGet libraries
+
+| Library | Strengths | Gaps for our requirements | What we take from it |
+|---|---|---|---|
+| **H.Pipes** | Popular, simple typed async wrapper; servers handle many clients | Older versions defaulted to BinaryFormatter; permissions in a separate package; no allowlist, message authentication, request timeouts or file transfer; AOT support not stated | Simple API and connection events |
+| **UiPath CoreIpc / UiPath.Ipc** | RPC with interface contracts and calls both ways; pipe client authentication; timeouts and cancellation | Built around interface RPC; AOT support not confirmed; no package allowlist, broadcast or file transfer | Timeout and cancellation design |
+| **StreamJsonRpc** (Microsoft) | Mature JSON-RPC over any stream; source-generated proxies; MessagePack formatter | Only partially NativeAOT-safe by its own docs; covers requests only | Source-generated typed clients |
+| **GrpcDotNetNamedPipes** | gRPC over pipes without ASP.NET Core; .NET Framework 4.6.2+ and .NET 5+ | Recent versions no longer list netstandard2.0; heavy gRPC and Protobuf stack; security limited to pipe permissions | Confirms pipes work well as an RPC transport |
+| **TinyIpc** | Broadcast bus with no server, on memory-mapped files | Small messages only; no identity, security, requests or files | Idea for broker-less broadcast |
+| **MessagePipe.Interprocess** (Cysharp) | Fast publish/subscribe and RPC | Built around DI; security not a focus | Publish/subscribe API design |
+
+**Conclusion:** none of them combines a netstandard2.0 host and client, Native AOT, package and publisher allowlists, per-message verification, separate message types, and file transfer handled by the library. Building WinIPC is justified.
+
+---
+
+## 13. Roadmap
 
 | Phase | Scope | Exit criteria |
 |---|---|---|
 | 0 | Repo scaffold, CI (build, test, AOT publish), analyzers, coding rules | Green CI on windows-latest |
-| 1 | Abstractions, framing, in-memory and named-pipe transports, request/response, logging | Round-trip tests. net48 and net8 AOT samples work. |
-| 2 | Win32 layer: pipe DACL, SQOS, collecting `PeerIdentity` (token, package, signer) | Integration tests: remote, cross-user, Low-IL and squatting cases are all rejected |
-| 3 | Allowlist rules, handshake modes, session key, per-frame MAC, liveness check, sender stamping | Handle-theft and replay tests are detected |
-| 4 | Permissions, broadcast hub, sticky broadcast, slow-consumer policy, rate limits, revocation | 100 clients × 10k events/s with no leaks |
-| 5 | Serializer adapters, source generator, MEL adapter | Zero trim and AOT warnings |
-| 6 | Handle passing, shared memory, action registry and activation, broker mode | Samples for each |
-| 7 | Hardening: fuzzing, benchmarks, security review, docs | 1.0 |
+| 1 | Abstractions, framing, in-memory and named-pipe transports, **Request** and **Command**, logging, baseline protections | Round-trip and timeout tests; net48 and net8 AOT samples work |
+| 2 | Security configuration: PipeAccess modes, presets, agreement step, `PeerIdentity` collection | Remote, cross-user, Low-IL and squatting tests behave as configured |
+| 3 | Allowed-app rules, handshake modes, session key, per-frame HMAC, process liveness check, sender stamping | Handle-theft and replay tests are detected |
+| 4 | **Event** type: broadcast hub, permissions, sticky values, slow-consumer policy, rate limits, revocation | 100 clients × 10k events/s with no leaks |
+| 5 | **Stream** type: stream connection, 2 MB chunks, buffer pool, flow control, resume, file transfer API | 10 GB transfer; resume after a killed connection; path traversal tests |
+| 6 | Serializer adapters, source generator, MEL adapter | Zero trim and AOT warnings |
+| 7 | Handle passing, action registry and activation, broker mode | Samples for each |
+| 8 | Hardening: fuzzing, benchmarks, security review, docs | 1.0 |
