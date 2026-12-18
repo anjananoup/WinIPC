@@ -12,6 +12,9 @@ internal static class HandshakeCrypto
     private static readonly byte[] SessionLabel = Encoding.ASCII.GetBytes("WinIPC/1 session key");
     private static readonly byte[] ClientToHostLabel = Encoding.ASCII.GetBytes("WinIPC/1 client to host");
     private static readonly byte[] HostToClientLabel = Encoding.ASCII.GetBytes("WinIPC/1 host to client");
+    private static readonly byte[] StreamJoinLabel = Encoding.ASCII.GetBytes("WinIPC/1 stream join");
+    private static readonly byte[] StreamJoinedLabel = Encoding.ASCII.GetBytes("WinIPC/1 stream joined");
+    private static readonly byte[] StreamKeyLabel = Encoding.ASCII.GetBytes("WinIPC/1 stream key");
 
     public static byte[] RandomBytes(int count)
     {
@@ -56,6 +59,15 @@ internal static class HandshakeCrypto
 
     public static (byte[] ClientToHost, byte[] HostToClient) DirectionKeys(byte[] sessionKey)
         => (Mac(sessionKey, ClientToHostLabel), Mac(sessionKey, HostToClientLabel));
+
+    /// <summary>The client proves a stream connection belongs to the session: it knows the session key and the ticket.</summary>
+    public static byte[] StreamJoinProof(byte[] sessionKey, byte[] ticket) => Mac(sessionKey, StreamJoinLabel, ticket);
+
+    /// <summary>The host proves the same, so a stream connection can't be answered by another process.</summary>
+    public static byte[] StreamJoinedProof(byte[] sessionKey, byte[] ticket) => Mac(sessionKey, StreamJoinedLabel, ticket);
+
+    /// <summary>The stream connection's own key; its direction keys come from <see cref="DirectionKeys"/>.</summary>
+    public static byte[] StreamKey(byte[] sessionKey, byte[] ticket) => Mac(sessionKey, StreamKeyLabel, ticket);
 
     /// <summary>Compares in time that depends only on the length.</summary>
     public static bool FixedTimeEquals(byte[] a, byte[] b)
@@ -113,12 +125,15 @@ internal sealed class FrameMac : IDisposable
         Buffer.BlockCopy(tag, 0, buffer, length, TagSize);
     }
 
-    public bool Verify(byte[] header, byte[] action, byte[] payload, byte[] tag)
+    public bool Verify(byte[] header, byte[] action, byte[] payload, byte[] tag) => Verify(header, action, payload, payload.Length, tag);
+
+    /// <summary>Checks a frame whose payload is the first <paramref name="payloadLength"/> bytes of <paramref name="payload"/>.</summary>
+    public bool Verify(byte[] header, byte[] action, byte[] payload, int payloadLength, byte[] tag)
     {
         _receive.Initialize();
         _receive.TransformBlock(header, 0, header.Length, null, 0);
         _receive.TransformBlock(action, 0, action.Length, null, 0);
-        _receive.TransformBlock(payload, 0, payload.Length, null, 0);
+        _receive.TransformBlock(payload, 0, payloadLength, null, 0);
         _receive.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
         byte[] expected = _receive.Hash!;
 

@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using WinIPC.Events;
 using WinIPC.Internal;
 using WinIPC.Protocol;
+using WinIPC.Streams;
 
 namespace WinIPC.Sessions;
 
@@ -33,6 +34,10 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     private readonly IpcCommandHandlers _commandHandlers;
     private readonly IIpcEventEndpoint? _events;
     private readonly EventOutbox _eventOutbox = new();
+    private readonly SemaphoreSlim _channelLock = new(1, 1);
+    private StreamChannel? _channel;
+    private TaskCompletionSource<StreamChannel>? _channelWaiter;
+    private byte[]? _sessionKey;
     private readonly Channel<OutgoingFrame> _controlQueue;
     private readonly Channel<OutgoingFrame> _normalQueue;
     private readonly Channel<QueuedCommand> _commandQueue;
@@ -59,9 +64,10 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     private int _closed;
     private int _started;
 
-    public IpcSession(IIpcConnection connection, IpcOptions options, IpcRequestHandlers requestHandlers, IpcCommandHandlers commandHandlers, IIpcEventEndpoint? events = null)
+    public IpcSession(IIpcConnection connection, IpcOptions options, IpcRequestHandlers requestHandlers, IpcCommandHandlers commandHandlers, IIpcEventEndpoint? events = null, IpcStreamHandlers? streams = null)
     {
         _events = events;
+        StreamHandlers = streams;
         _connection = connection;
         _stream = connection.Stream;
         _options = options;
@@ -108,6 +114,22 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         IpcPeerDecision? decision = Volatile.Read(ref _decision);
         return decision is null || decision.Grants(permission);
     }
+
+    internal IpcOptions Options => _options;
+
+    /// <summary>Receivers for incoming streams on this side.</summary>
+    internal IpcStreamHandlers? StreamHandlers { get; }
+
+    /// <summary>Client side: opens another connection to the host, for the stream connection.</summary>
+    internal Func<CancellationToken, Task<IIpcConnection>>? StreamConnector { get; set; }
+
+    /// <summary>Host side: registers a one-time ticket for this session's stream connection.</summary>
+    internal Func<IpcSession, byte[]>? TicketIssuer { get; set; }
+
+    /// <summary>The key derived in the handshake (also without per-frame integrity). Proves stream connections.</summary>
+    internal byte[]? SessionKey => Volatile.Read(ref _sessionKey);
+
+    internal bool UsesIntegrity => _mac is not null;
 
     /// <summary>The largest message body the peer accepts.</summary>
     internal int PeerMaxMessageSize => _peerMaxMessageSize;
@@ -206,12 +228,12 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     /// Host side: Hello → checks (limit, version, settings, peer rules) → HelloAck → HelloProof → HelloDone.
     /// Rejects when <paramref name="rejectReason"/> is set.
     /// </summary>
-    public async Task HostHandshakeAsync(string? rejectReason, CancellationToken cancellationToken)
+    public async Task HostHandshakeAsync(string? rejectReason, Frame? firstFrame, CancellationToken cancellationToken)
     {
         await RunHandshakeAsync(
             async token =>
             {
-                Frame helloFrame = await ReadHandshakeFrameAsync(FrameKind.Hello, token).ConfigureAwait(false);
+                Frame helloFrame = firstFrame is null ? await ReadHandshakeFrameAsync(FrameKind.Hello, token).ConfigureAwait(false) : CheckHandshakeFrame(firstFrame, FrameKind.Hello);
 
                 // Windows lets a pipe server read the client's token only after the client has sent data.
                 ResolvePeerIdentity();
@@ -338,12 +360,13 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     /// <summary>Derives the per-direction keys. Frames after the handshake carry an HMAC tag from here on.</summary>
     private void EnableIntegrity(IpcMessageIntegrity integrity, byte[] hostSecret, byte[] transcript, byte[]? modeSecret, bool isHost)
     {
+        byte[] sessionKey = HandshakeCrypto.SessionKey(hostSecret, transcript, modeSecret);
+        Volatile.Write(ref _sessionKey, sessionKey);
         if (integrity != IpcMessageIntegrity.Hmac)
         {
             return;
         }
 
-        byte[] sessionKey = HandshakeCrypto.SessionKey(hostSecret, transcript, modeSecret);
         (byte[] clientToHost, byte[] hostToClient) = HandshakeCrypto.DirectionKeys(sessionKey);
         _mac = isHost ? new FrameMac(hostToClient, clientToHost) : new FrameMac(clientToHost, hostToClient);
     }
@@ -465,6 +488,11 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     {
         Frame? frame = await FrameCodec.ReadAsync(_stream, _headerBuffer, Handshake.MaxPayload, cancellationToken).ConfigureAwait(false)
             ?? throw new IpcHandshakeException("The peer closed the connection during the handshake.");
+        return CheckHandshakeFrame(frame, expected);
+    }
+
+    private Frame CheckHandshakeFrame(Frame frame, FrameKind expected)
+    {
         ValidateSequence(frame);
         if (frame.Kind != expected)
         {
@@ -543,6 +571,8 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         _normalQueue.Writer.TryComplete();
         _commandQueue.Writer.TryComplete();
         _eventOutbox.Close();
+        Volatile.Read(ref _channel)?.Close(null);
+        _channelWaiter?.TrySetCanceled();
 
         try
         {
@@ -703,8 +733,34 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                 RequireEvents(frame, host: false).OnEvent(this, frame);
                 return null;
 
+            case FrameKind.StreamTicketRequest:
+                RequireCorrelationId(frame);
+                if (TicketIssuer is null)
+                {
+                    throw new IpcProtocolViolationException("Unexpected StreamTicketRequest frame on a client.");
+                }
+
+                SendResult(FrameKind.StreamTicket, frame.CorrelationId, ResultCodec.EncodeSuccess(TicketIssuer(this)));
+                return null;
+
+            case FrameKind.StreamTicket when frame.CorrelationId == 0:
+                // The host wants to send a stream and asks this client to open the stream connection.
+                if (StreamConnector is null)
+                {
+                    throw new IpcProtocolViolationException("Unexpected StreamTicket frame on the host.");
+                }
+
+                DecodedResult offered = ResultCodec.Decode(frame.Payload);
+                if (offered.Status == IpcStatus.Success && offered.Body.Count == StreamCodec.TicketSize)
+                {
+                    _ = OpenChannelInBackgroundAsync(Copy(offered.Body));
+                }
+
+                return null;
+
             case FrameKind.Response:
             case FrameKind.CommandAck:
+            case FrameKind.StreamTicket:
             case FrameKind.SubscribeAck:
             case FrameKind.PublishAck:
                 RequireCorrelationId(frame);
@@ -1249,6 +1305,221 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         }
     }
 
+    // ---------------------------------------------------------------- streams
+
+    /// <summary>Sends a stream to the peer over the stream connection, opening it first if needed.</summary>
+    internal async Task<IpcStreamResult> SendStreamAsync(string action, Stream source, string fileName, long totalSize, byte[] message, IpcStreamSendOptions? options, CancellationToken cancellationToken)
+    {
+        FrameCodec.EncodeAction(action);
+        if (!IsConnected)
+        {
+            return new IpcStreamResult(options?.ResumeTransferId ?? 0, IpcStatus.Disconnected, IpcErrorCodes.None, "The session is closed.", 0);
+        }
+
+        if (message.Length > _peerMaxMessageSize)
+        {
+            throw new IpcException($"The stream message is {message.Length} bytes, but {Peer} accepts at most {_peerMaxMessageSize} bytes.");
+        }
+
+        StreamChannel channel;
+        try
+        {
+            channel = await GetStreamChannelAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IpcHandshakeException or IOException or TimeoutException or ObjectDisposedException or IpcTransportException)
+        {
+            _logger.Write(IpcLogLevel.Warning, IpcEventIds.StreamChannelRejected, $"Opening the stream connection to {Peer} failed: {ex.Message}");
+            return new IpcStreamResult(options?.ResumeTransferId ?? 0, IpcStatus.Disconnected, IpcErrorCodes.None, "Opening the stream connection failed: " + ex.Message, 0);
+        }
+
+        return await channel.SendAsync(action, source, fileName, totalSize, message, options, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<StreamChannel> GetStreamChannelAsync(CancellationToken cancellationToken)
+    {
+        StreamChannel? current = Volatile.Read(ref _channel);
+        if (current is { IsOpen: true })
+        {
+            return current;
+        }
+
+        await _channelLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            current = Volatile.Read(ref _channel);
+            if (current is { IsOpen: true })
+            {
+                return current;
+            }
+
+            if (StreamConnector is not null)
+            {
+                Exchange exchange = await SendAndWaitAsync(FrameKind.StreamTicketRequest, FrameFlags.None, null, Array.Empty<byte>(), _options.HandshakeTimeout, cancellationToken).ConfigureAwait(false);
+                if (exchange.Response is null || !TryDecodeResult(exchange.Response, out DecodedResult ticket) || ticket.Status != IpcStatus.Success || ticket.Body.Count != StreamCodec.TicketSize)
+                {
+                    throw new IpcHandshakeException("The host didn't issue a stream ticket: " + exchange.Message);
+                }
+
+                return await ConnectChannelAsync(Copy(ticket.Body), cancellationToken).ConfigureAwait(false);
+            }
+
+            // Host: ask the client to connect, then wait for the connection to join.
+            var waiter = new TaskCompletionSource<StreamChannel>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _channelWaiter = waiter;
+            byte[] issued = TicketIssuer!(this);
+            if (!EnqueueControl(new OutgoingFrame(FrameKind.StreamTicket, 0, ResultCodec.EncodeSuccess(issued))))
+            {
+                throw new IOException("The session is closed.");
+            }
+
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
+            timeout.CancelAfter(TimeSpan.FromTicks(_options.HandshakeTimeout.Ticks * 2));
+            try
+            {
+                return await waiter.Task.WaitWithCancellationAsync(timeout.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException("The client didn't open the stream connection in time.");
+            }
+        }
+        finally
+        {
+            _channelLock.Release();
+        }
+    }
+
+    private async Task OpenChannelInBackgroundAsync(byte[] ticket)
+    {
+        try
+        {
+            await _channelLock.WaitAsync(_lifetime.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        try
+        {
+            if (Volatile.Read(ref _channel) is not { IsOpen: true })
+            {
+                await ConnectChannelAsync(ticket, _lifetime.Token).ConfigureAwait(false);
+            }
+        }
+#pragma warning disable CA1031 // The host's send fails with its own timeout; log here.
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            _logger.Write(IpcLogLevel.Warning, IpcEventIds.StreamChannelRejected, $"Opening the stream connection the host asked for failed: {ex.Message}");
+        }
+        finally
+        {
+            _channelLock.Release();
+        }
+    }
+
+    /// <summary>Client side: opens the second connection and joins it to this session with the ticket.</summary>
+    private async Task<StreamChannel> ConnectChannelAsync(byte[] ticket, CancellationToken cancellationToken)
+    {
+        IIpcConnection connection = await StreamConnector!(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
+            timeout.CancelAfter(_options.HandshakeTimeout);
+            using CancellationTokenRegistration abort = timeout.Token.Register(static state => ((IIpcConnection)state!).Dispose(), connection);
+            byte[] sessionKey = SessionKey ?? throw new IpcHandshakeException("The session has no key.");
+            byte[] join = FrameCodec.Encode(FrameKind.StreamJoin, FrameFlags.None, 1, 0, 0, null, StreamCodec.EncodeJoin(ticket, HandshakeCrypto.StreamJoinProof(sessionKey, ticket), _options.StreamChunkSize));
+            await connection.Stream.WriteAsync(join, 0, join.Length, timeout.Token).ConfigureAwait(false);
+            await connection.Stream.FlushAsync(timeout.Token).ConfigureAwait(false);
+
+            Frame? reply = await FrameCodec.ReadAsync(connection.Stream, new byte[FrameCodec.HeaderSize], 4096, timeout.Token).ConfigureAwait(false);
+            if (reply is null || reply.Kind != FrameKind.StreamJoined || reply.Sequence != 1)
+            {
+                throw new IpcHandshakeException("The host didn't accept the stream connection.");
+            }
+
+            (bool accepted, int chunkSize, byte[] proof, string reason) = StreamCodec.DecodeJoined(reply.Payload);
+            if (!accepted)
+            {
+                throw new IpcHandshakeException("The host refused the stream connection: " + reason);
+            }
+
+            if (!HandshakeCrypto.FixedTimeEquals(proof, HandshakeCrypto.StreamJoinedProof(sessionKey, ticket)))
+            {
+                throw new IpcHandshakeException("The stream connection was answered by a process that doesn't know the session key.");
+            }
+
+            if (chunkSize < IpcOptions.MinChunkSize || chunkSize > _options.StreamChunkSize)
+            {
+                throw new IpcHandshakeException($"The host chose an invalid chunk size {chunkSize}.");
+            }
+
+            int? hostPid = SafeIdentity(connection)?.ProcessId;
+            if (hostPid is int pid && Peer.ProcessId is int expected && pid != expected)
+            {
+                throw new IpcHandshakeException($"The stream connection reached process {pid}, not the host (process {expected}).");
+            }
+
+            return Attach(connection, ticket, chunkSize, isHost: false);
+        }
+        catch
+        {
+            connection.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Host side: a stream connection presented a valid ticket and proof for this session.</summary>
+    internal bool TryAttachStreamChannel(IIpcConnection connection, byte[] ticket, int chunkSize)
+    {
+        if (!IsConnected || Volatile.Read(ref _channel) is { IsOpen: true })
+        {
+            return false;
+        }
+
+        StreamChannel channel = Attach(connection, ticket, chunkSize, isHost: true);
+        _channelWaiter?.TrySetResult(channel);
+        return true;
+    }
+
+    private StreamChannel Attach(IIpcConnection connection, byte[] ticket, int chunkSize, bool isHost)
+    {
+        var channel = new StreamChannel(this, connection, ticket, chunkSize, isHost);
+        channel.Closed += c => Interlocked.CompareExchange(ref _channel, null, c);
+        Volatile.Write(ref _channel, channel);
+        channel.Start();
+        if (Volatile.Read(ref _closed) == 1)
+        {
+            channel.Close(null);
+        }
+
+        _logger.Write(IpcLogLevel.Information, IpcEventIds.StreamChannelOpened, $"Stream connection for session {Id} with {Peer} opened ({chunkSize / 1024} KB chunks).");
+        return channel;
+    }
+
+    private static byte[] Copy(ArraySegment<byte> segment)
+    {
+        byte[] copy = new byte[segment.Count];
+        Buffer.BlockCopy(segment.Array!, segment.Offset, copy, 0, segment.Count);
+        return copy;
+    }
+
+    private PeerIdentity? SafeIdentity(IIpcConnection connection)
+    {
+        try
+        {
+            return connection.ResolvePeerIdentity();
+        }
+#pragma warning disable CA1031 // Missing identity skips the check, like the primary connection.
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            _logger.Write(IpcLogLevel.Debug, IpcEventIds.TransportError, "Reading the stream connection's peer identity failed.", ex);
+            return null;
+        }
+    }
+
     /// <summary>Host side: tells the client the host ended its subscription (its access was revoked).</summary>
     internal void NotifyUnsubscribed(byte[] actionBytes) => EnqueueControl(new OutgoingFrame(FrameKind.Unsubscribe, 0, null, actionBytes));
 
@@ -1263,7 +1534,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         return _events;
     }
 
-    private async Task<Exchange> SendAndWaitAsync(FrameKind kind, FrameFlags flags, byte[] action, byte[] payload, TimeSpan timeout, CancellationToken cancellationToken)
+    private async Task<Exchange> SendAndWaitAsync(FrameKind kind, FrameFlags flags, byte[]? action, byte[] payload, TimeSpan timeout, CancellationToken cancellationToken)
     {
         long id = Interlocked.Increment(ref _nextCorrelationId);
         var waiter = new TaskCompletionSource<Frame>(TaskCreationOptions.RunContinuationsAsynchronously);

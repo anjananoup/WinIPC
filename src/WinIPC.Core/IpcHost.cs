@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using WinIPC.Internal;
+using WinIPC.Protocol;
 using WinIPC.Sessions;
 
 namespace WinIPC;
@@ -21,6 +22,7 @@ public sealed class IpcHost : IDisposable
     private readonly ConcurrentDictionary<long, IpcSession> _sessions = new();
     private readonly CancellationTokenSource _stopping = new();
     private readonly ConcurrentDictionary<IpcChildLaunch, byte> _childLaunches = new();
+    private readonly ConcurrentDictionary<string, StreamTicket> _streamTickets = new(StringComparer.Ordinal);
     private IIpcListener? _listener;
     private Task? _acceptLoop;
     private int _state; // 0 new, 1 started, 2 stopped
@@ -35,6 +37,7 @@ public sealed class IpcHost : IDisposable
         _logger = options.Logger;
         _options.FindChildLaunch = FindChildLaunch;
         Events = new IpcHostEvents(options);
+        Streams = new IpcHostStreams(this);
     }
 
     /// <summary>The endpoint name, for example the pipe name.</summary>
@@ -45,6 +48,9 @@ public sealed class IpcHost : IDisposable
 
     /// <summary>Command handlers for all sessions.</summary>
     public IpcCommandHandlers Commands { get; } = new IpcCommandHandlers();
+
+    /// <summary>File and stream receivers, and sending files to clients.</summary>
+    public IpcHostStreams Streams { get; }
 
     /// <summary>Broadcast topics: declare them, publish, and handle events from clients.</summary>
     public IpcHostEvents Events { get; }
@@ -108,6 +114,7 @@ public sealed class IpcHost : IDisposable
 
         await Task.WhenAll(_sessions.Values.Select(s => s.CloseAsync())).ConfigureAwait(false);
         Events.Stop();
+        Streams.Resume.Clear();
         _logger.Write(IpcLogLevel.Information, IpcEventIds.HostStopped, $"Host on '{Endpoint}' stopped.");
     }
 
@@ -176,7 +183,21 @@ public sealed class IpcHost : IDisposable
         bool slotReserved = false;
         try
         {
-            var session = new IpcSession(connection, _options, Requests, Commands, Events);
+            // The first frame says what this connection is: a new client (Hello) or a session's stream connection.
+            Frame? first = await ReadFirstFrameAsync(connection).ConfigureAwait(false);
+            if (first is null)
+            {
+                connection.Dispose();
+                return;
+            }
+
+            if (first.Kind == FrameKind.StreamJoin)
+            {
+                await JoinStreamConnectionAsync(connection, first).ConfigureAwait(false);
+                return;
+            }
+
+            var session = new IpcSession(connection, _options, Requests, Commands, Events, Streams) { TicketIssuer = IssueStreamTicket };
             string? rejectReason = null;
             if (Interlocked.Increment(ref _reservedSlots) > _options.MaxConnections)
             {
@@ -191,7 +212,7 @@ public sealed class IpcHost : IDisposable
 
             try
             {
-                await session.HostHandshakeAsync(rejectReason, _stopping.Token).ConfigureAwait(false);
+                await session.HostHandshakeAsync(rejectReason, first, _stopping.Token).ConfigureAwait(false);
             }
 #pragma warning disable CA1031 // A failed handshake only affects this connection; it is already logged.
             catch (Exception)
@@ -239,6 +260,172 @@ public sealed class IpcHost : IDisposable
                 Interlocked.Decrement(ref _reservedSlots);
             }
         }
+    }
+
+    private async Task<Frame?> ReadFirstFrameAsync(IIpcConnection connection)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
+        timeout.CancelAfter(_options.HandshakeTimeout);
+        using CancellationTokenRegistration abort = timeout.Token.Register(static state => ((IIpcConnection)state!).Dispose(), connection);
+        try
+        {
+            Frame? frame = await FrameCodec.ReadAsync(connection.Stream, new byte[FrameCodec.HeaderSize], Handshake.MaxPayload, timeout.Token).ConfigureAwait(false);
+            if (frame is null)
+            {
+                _logger.Write(IpcLogLevel.Warning, IpcEventIds.HandshakeFailed, $"{connection.Peer} closed the connection before the handshake.");
+            }
+
+            return frame;
+        }
+#pragma warning disable CA1031 // A connection that never sends a valid first frame is just closed.
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            if (timeout.IsCancellationRequested && !_stopping.IsCancellationRequested)
+            {
+                _logger.Write(IpcLogLevel.Warning, IpcEventIds.HandshakeTimeout, $"Closing {connection.Peer}: it sent nothing within {_options.HandshakeTimeout}.");
+            }
+            else
+            {
+                _logger.Write(IpcLogLevel.Warning, IpcEventIds.HandshakeFailed, $"Closing {connection.Peer}: no valid first frame ({ex.Message}).");
+            }
+
+            return null;
+        }
+    }
+
+    /// <summary>Registers a one-time ticket for a session's stream connection. Replaces the session's earlier ticket.</summary>
+    private byte[] IssueStreamTicket(IpcSession session)
+    {
+        long now = MonotonicClock.NowMs;
+        foreach (KeyValuePair<string, StreamTicket> pair in _streamTickets)
+        {
+            if (pair.Value.ExpiresAtMs <= now || ReferenceEquals(pair.Value.Session, session))
+            {
+                _streamTickets.TryRemove(pair.Key, out _);
+            }
+        }
+
+        byte[] ticket = HandshakeCrypto.RandomBytes(StreamCodec.TicketSize);
+        _streamTickets[Convert.ToBase64String(ticket)] = new StreamTicket(session, now + (long)(_options.HandshakeTimeout.TotalMilliseconds * 2));
+        return ticket;
+    }
+
+    /// <summary>
+    /// Checks a stream connection: one-time ticket, proof of the session key, same process as the session. Then attaches
+    /// it to the session.
+    /// </summary>
+    private async Task JoinStreamConnectionAsync(IIpcConnection connection, Frame join)
+    {
+        string? refusal = null;
+        IpcSession? session = null;
+        byte[] ticket = Array.Empty<byte>();
+        int chunkSize = 0;
+        try
+        {
+            (ticket, byte[] proof, int offered) = StreamCodec.DecodeJoin(join.Payload);
+            if (join.Sequence != 1)
+            {
+                refusal = "bad sequence";
+            }
+            else if (!_streamTickets.TryRemove(Convert.ToBase64String(ticket), out StreamTicket? entry) || entry.ExpiresAtMs <= MonotonicClock.NowMs || !entry.Session.IsConnected)
+            {
+                refusal = "unknown or expired ticket";
+            }
+            else if (entry.Session.SessionKey is not byte[] key || !HandshakeCrypto.FixedTimeEquals(proof, HandshakeCrypto.StreamJoinProof(key, ticket)))
+            {
+                refusal = "wrong proof";
+            }
+            else if (offered < IpcOptions.MinChunkSize || offered > IpcOptions.MaxChunkSize)
+            {
+                refusal = "invalid chunk size";
+            }
+            else
+            {
+                session = entry.Session;
+                chunkSize = Math.Min(offered, _options.StreamChunkSize);
+                refusal = CompareProcess(connection, session);
+            }
+        }
+        catch (IpcProtocolViolationException ex)
+        {
+            refusal = ex.Message;
+        }
+
+        try
+        {
+            if (refusal is not null)
+            {
+                _logger.Write(IpcLogLevel.Warning, IpcEventIds.StreamChannelRejected, $"Refused a stream connection from {connection.Peer}: {refusal}.");
+                await WriteJoinedAsync(connection, StreamCodec.EncodeJoinRefused("The stream connection was refused.")).ConfigureAwait(false);
+                connection.Dispose();
+                return;
+            }
+
+            await WriteJoinedAsync(connection, StreamCodec.EncodeJoined(chunkSize, HandshakeCrypto.StreamJoinedProof(session!.SessionKey!, ticket))).ConfigureAwait(false);
+            if (!session.TryAttachStreamChannel(connection, ticket, chunkSize))
+            {
+                connection.Dispose();
+            }
+        }
+#pragma warning disable CA1031 // A failing stream connection only affects itself.
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            _logger.Write(IpcLogLevel.Warning, IpcEventIds.StreamChannelRejected, $"Joining a stream connection from {connection.Peer} failed.", ex);
+            connection.Dispose();
+        }
+    }
+
+    /// <summary>The stream connection must come from the session's own process (same PID and start time).</summary>
+    private static string? CompareProcess(IIpcConnection connection, IpcSession session)
+    {
+        PeerIdentity joined;
+        try
+        {
+            joined = connection.ResolvePeerIdentity();
+        }
+#pragma warning disable CA1031 // Without an identity the check below can't pass when the session has one.
+        catch
+        {
+            joined = PeerIdentity.Unknown;
+        }
+#pragma warning restore CA1031
+
+        PeerIdentity expected = session.Peer.Identity;
+        if (expected.ProcessId is int pid && joined.ProcessId != pid)
+        {
+            return $"it comes from process {joined.ProcessId?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "unknown"}, not the session's process {pid}";
+        }
+
+        if (expected.ProcessStartTime is DateTimeOffset start && joined.ProcessStartTime is DateTimeOffset other && start != other)
+        {
+            return "it comes from a different process with the same ID";
+        }
+
+        return null;
+    }
+
+    private static async Task WriteJoinedAsync(IIpcConnection connection, byte[] payload)
+    {
+        byte[] frame = FrameCodec.Encode(FrameKind.StreamJoined, FrameFlags.None, 1, 0, 0, null, payload);
+        await connection.Stream.WriteAsync(frame, 0, frame.Length).ConfigureAwait(false);
+        await connection.Stream.FlushAsync().ConfigureAwait(false);
+    }
+
+    internal bool Owns(IIpcSession session) => _sessions.TryGetValue(session.Id, out IpcSession? own) && ReferenceEquals(own, session);
+
+    private sealed class StreamTicket
+    {
+        public StreamTicket(IpcSession session, long expiresAtMs)
+        {
+            Session = session;
+            ExpiresAtMs = expiresAtMs;
+        }
+
+        public IpcSession Session { get; }
+
+        public long ExpiresAtMs { get; }
     }
 
     /// <summary>

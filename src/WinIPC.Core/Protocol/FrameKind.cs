@@ -30,7 +30,19 @@ internal enum FrameKind : byte
     PublishAck = 36,
     Event = 37,
 
-    // 48-63 reserved for Stream.
+    // 48-63: streams. Tickets travel on the primary connection; the rest on the stream connection.
+    StreamTicketRequest = 48,
+    StreamTicket = 49,
+    StreamJoin = 50,
+    StreamJoined = 51,
+    StreamOpen = 52,
+    StreamAccept = 53,
+    StreamChunk = 54,
+    StreamAck = 55,
+    StreamEnd = 56,
+    StreamResult = 57,
+    StreamCancel = 58,
+    StreamAbort = 59,
 }
 
 internal static class FrameKindExtensions
@@ -40,7 +52,8 @@ internal static class FrameKindExtensions
         FrameKind.Hello or FrameKind.HelloAck or FrameKind.Ping or FrameKind.Pong or FrameKind.Cancel
             or FrameKind.Goodbye or FrameKind.ProtocolError or FrameKind.HelloProof or FrameKind.HelloDone or FrameKind.Request or FrameKind.Response
             or FrameKind.Command or FrameKind.CommandAck
-            or FrameKind.Subscribe or FrameKind.SubscribeAck or FrameKind.Unsubscribe or FrameKind.Publish or FrameKind.PublishAck or FrameKind.Event => true,
+            or FrameKind.Subscribe or FrameKind.SubscribeAck or FrameKind.Unsubscribe or FrameKind.Publish or FrameKind.PublishAck or FrameKind.Event
+            or (>= FrameKind.StreamTicketRequest and <= FrameKind.StreamAbort) => true,
         _ => false,
     };
 
