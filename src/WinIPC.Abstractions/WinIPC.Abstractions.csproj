@@ -8,4 +8,10 @@
     <PackageReference Include="System.Memory" />
     <PackageReference Include="Microsoft.Bcl.AsyncInterfaces" />
   </ItemGroup>
+
+  <ItemGroup>
+    <!-- IpcPayload hands its buffer to the core without a copy (IIpcPayloadTransfer). -->
+    <InternalsVisibleTo Include="WinIPC.Core" />
+    <InternalsVisibleTo Include="WinIPC.Tests" />
+  </ItemGroup>
 </Project>

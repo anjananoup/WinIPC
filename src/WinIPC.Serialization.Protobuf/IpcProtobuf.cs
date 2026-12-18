@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using Google.Protobuf;
 
 namespace WinIPC;
@@ -9,12 +10,15 @@ namespace WinIPC;
 /// </summary>
 public static class IpcProtobuf
 {
-    /// <summary>Creates a serializer for a generated message type from its static <c>Parser</c>.</summary>
-    public static IIpcSerializer<T> Serializer<T>(MessageParser<T> parser)
+    /// <summary>
+    /// Creates a serializer for a generated message type from its static <c>Parser</c>. It is an
+    /// <see cref="IIpcBufferSerializer{T}"/>: requests, responses and commands are written straight into pooled buffers.
+    /// </summary>
+    public static IIpcBufferSerializer<T> Serializer<T>(MessageParser<T> parser)
         where T : IMessage<T>
         => new ProtobufIpcSerializer<T>(parser ?? throw new ArgumentNullException(nameof(parser)));
 
-    private sealed class ProtobufIpcSerializer<T> : IIpcSerializer<T>
+    private sealed class ProtobufIpcSerializer<T> : IIpcBufferSerializer<T>
         where T : IMessage<T>
     {
         private readonly MessageParser<T> _parser;
@@ -32,6 +36,16 @@ public static class IpcProtobuf
             }
 
             return value.ToByteArray();
+        }
+
+        public void Serialize(T value, IBufferWriter<byte> destination)
+        {
+            if (value is null)
+            {
+                throw new ArgumentNullException(nameof(value), "Protocol Buffers messages can't be null.");
+            }
+
+            value.WriteTo(destination);
         }
 
         public T Deserialize(ReadOnlySpan<byte> data) => _parser.ParseFrom(data);

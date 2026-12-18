@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 
@@ -16,11 +17,14 @@ namespace WinIPC;
 /// </summary>
 public static class IpcJson
 {
-    /// <summary>Creates a serializer for <typeparamref name="T"/> from source-generated metadata.</summary>
-    public static IIpcSerializer<T> Serializer<T>(JsonTypeInfo<T> typeInfo)
+    /// <summary>
+    /// Creates a serializer for <typeparamref name="T"/> from source-generated metadata. It is an
+    /// <see cref="IIpcBufferSerializer{T}"/>: requests, responses and commands are written straight into pooled buffers.
+    /// </summary>
+    public static IIpcBufferSerializer<T> Serializer<T>(JsonTypeInfo<T> typeInfo)
         => new JsonIpcSerializer<T>(typeInfo ?? throw new ArgumentNullException(nameof(typeInfo)));
 
-    private sealed class JsonIpcSerializer<T> : IIpcSerializer<T>
+    private sealed class JsonIpcSerializer<T> : IIpcBufferSerializer<T>
     {
         private readonly JsonTypeInfo<T> _typeInfo;
 
@@ -30,6 +34,12 @@ public static class IpcJson
         }
 
         public byte[] Serialize(T value) => JsonSerializer.SerializeToUtf8Bytes(value, _typeInfo);
+
+        public void Serialize(T value, IBufferWriter<byte> destination)
+        {
+            using var writer = new Utf8JsonWriter(destination);
+            JsonSerializer.Serialize(writer, value, _typeInfo);
+        }
 
         // A JSON "null" gives default(T); invalid JSON throws, which WinIPC reports as an invalid payload.
         public T Deserialize(ReadOnlySpan<byte> data) => JsonSerializer.Deserialize(data, _typeInfo)!;

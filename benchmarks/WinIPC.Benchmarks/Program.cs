@@ -13,7 +13,7 @@ using WinIPC.Windows;
 
 // WinIPC benchmarks. A plain console app with no benchmark framework, so it also runs as a Native AOT binary.
 //
-//   WinIPC.Benchmarks [all|latency|throughput|events|transfer|crypto] [--pipes] [--hmac|--gcm|--no-hmac] [--size 10GB] [--chunk 2MB]
+//   WinIPC.Benchmarks [all|latency|throughput|events|transfer|crypto] [--pipes] [--hmac|--gcm|--no-hmac] [--payload] [--size 10GB] [--chunk 2MB]
 //
 // --pipes uses named pipes (Windows); the default is the in-memory transport, which measures the library itself.
 // Results are indicative: run on an idle machine, Release build, and compare runs on the same machine only.
@@ -45,7 +45,7 @@ switch (settings.Mode)
         await Benchmarks.TransferAsync(settings);
         break;
     default:
-        Console.WriteLine("Usage: WinIPC.Benchmarks [all|latency|throughput|events|transfer|crypto] [--pipes] [--hmac|--gcm|--no-hmac] [--size 1GB] [--chunk 2MB]");
+        Console.WriteLine("Usage: WinIPC.Benchmarks [all|latency|throughput|events|transfer|crypto] [--pipes] [--hmac|--gcm|--no-hmac] [--payload] [--size 1GB] [--chunk 2MB]");
         return 1;
 }
 
@@ -60,6 +60,9 @@ internal sealed class Settings
     public IpcMessageIntegrity Integrity { get; private set; } = IpcMessageIntegrity.Auto;
 
     public long TransferSize { get; private set; } = 1L << 30;
+
+    /// <summary>Latency with <see cref="IpcSerializers.Payload"/> (pooled, no copies) instead of byte arrays.</summary>
+    public bool Payload { get; private set; }
 
     public int ChunkSize { get; private set; } = 2 * 1024 * 1024;
 
@@ -83,6 +86,9 @@ internal sealed class Settings
                     break;
                 case "--no-hmac":
                     s.Integrity = IpcMessageIntegrity.None;
+                    break;
+                case "--payload":
+                    s.Payload = true;
                     break;
                 case "--size" when i + 1 < args.Length:
                     s.TransferSize = ParseSize(args[++i]);
@@ -244,9 +250,15 @@ internal static class Benchmarks
     public static async Task LatencyAsync(Settings settings)
     {
         Console.WriteLine();
-        Console.WriteLine("== Request latency (one request at a time)");
+        Console.WriteLine(settings.Payload
+            ? "== Request latency (one request at a time, IpcPayload: pooled buffers, no copies)"
+            : "== Request latency (one request at a time)");
+        IIpcBufferSerializer<IpcPayload> payloads = IpcSerializers.Payload;
         await using Pair pair = await Pair.StartAsync(settings, host =>
-            host.Requests.Handle("echo", IpcSerializers.Bytes, IpcSerializers.Bytes, (byte[] b, IpcRequestContext _) => b));
+        {
+            host.Requests.Handle("echo", IpcSerializers.Bytes, IpcSerializers.Bytes, (byte[] b, IpcRequestContext _) => b);
+            host.Requests.Handle("payload.echo", payloads, payloads, (IpcPayload p, IpcRequestContext _) => p);
+        });
 
         foreach (int size in new[] { 16, 1024, 64 * 1024, 1024 * 1024 })
         {
@@ -254,26 +266,47 @@ internal static class Benchmarks
             int count = size >= 1024 * 1024 ? 200 : size >= 64 * 1024 ? 2_000 : 20_000;
             for (int i = 0; i < Math.Min(count / 10, 1000); i++)
             {
-                await pair.Client.Requests.SendAsync("echo", body, IpcSerializers.Bytes, IpcSerializers.Bytes);
+                await EchoAsync();
             }
 
             double[] samples = new double[count];
+            long allocated = GC.GetTotalAllocatedBytes(precise: true);
             var total = Stopwatch.StartNew();
             for (int i = 0; i < count; i++)
             {
                 long start = Stopwatch.GetTimestamp();
-                IpcResult<byte[]> result = await pair.Client.Requests.SendAsync("echo", body, IpcSerializers.Bytes, IpcSerializers.Bytes);
+                await EchoAsync();
                 samples[i] = (Stopwatch.GetTimestamp() - start) * 1_000_000.0 / Stopwatch.Frequency;
-                if (!result.IsSuccess)
-                {
-                    throw new InvalidOperationException(result.ToString());
-                }
             }
 
             total.Stop();
+            double perRequest = (GC.GetTotalAllocatedBytes(precise: true) - allocated) / (double)count;
             Array.Sort(samples);
             Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                $"  {Size(size),8}: p50 {samples[count / 2],8:F1} µs   p99 {samples[(int)(count * 0.99)],8:F1} µs   {count / total.Elapsed.TotalSeconds,9:F0} req/s"));
+                $"  {Size(size),8}: p50 {samples[count / 2],8:F1} µs   p99 {samples[(int)(count * 0.99)],8:F1} µs   {count / total.Elapsed.TotalSeconds,9:F0} req/s   {perRequest / 1024,8:F1} KB allocated/req"));
+
+            async Task EchoAsync()
+            {
+                if (settings.Payload)
+                {
+                    // Wrap doesn't copy; WinIPC writes the array as it is, and the response arrives in a pooled buffer.
+                    IpcResult<IpcPayload> result = await pair.Client.Requests.SendAsync("payload.echo", IpcPayload.Wrap(body), payloads, payloads);
+                    if (!result.IsSuccess)
+                    {
+                        throw new InvalidOperationException(result.ToString());
+                    }
+
+                    result.Value.Dispose();
+                }
+                else
+                {
+                    IpcResult<byte[]> result = await pair.Client.Requests.SendAsync("echo", body, IpcSerializers.Bytes, IpcSerializers.Bytes);
+                    if (!result.IsSuccess)
+                    {
+                        throw new InvalidOperationException(result.ToString());
+                    }
+                }
+            }
         }
     }
 

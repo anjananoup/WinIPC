@@ -454,11 +454,21 @@ Each adapter is its own package, so the core keeps no third-party dependencies.
 
 | Package | API | Notes |
 |---|---|---|
-| `WinIPC.Serialization.SystemTextJson` | `IpcJson.Serializer(MyJsonContext.Default.Order)` | Takes a source-generated `JsonTypeInfo<T>`. There is no overload that takes plain `JsonSerializerOptions`, so reflection-based JSON can't slip in. |
-| `WinIPC.Serialization.Protobuf` | `IpcProtobuf.Serializer(Order.Parser)` | Uses the generated `MessageParser<T>`. A null message throws. |
+| `WinIPC.Serialization.SystemTextJson` | `IpcJson.Serializer(MyJsonContext.Default.Order)` | Takes a source-generated `JsonTypeInfo<T>`. There is no overload that takes plain `JsonSerializerOptions`, so reflection-based JSON can't slip in. Writes into pooled buffers (§9.3). |
+| `WinIPC.Serialization.Protobuf` | `IpcProtobuf.Serializer(Order.Parser)` | Uses the generated `MessageParser<T>`. A null message throws. Writes into pooled buffers (§9.3). |
 | `WinIPC.Extensions.Logging` | `builder.UseMicrosoftLogging(loggerFactory)` or `new IpcMicrosoftLogger(ilogger)` | Category `WinIPC`. Levels map one to one, and the library's event ID becomes the `EventId`. Exceptions thrown by a logging provider are swallowed. |
 
 A serializer that throws on receive becomes `IpcErrorCodes.InvalidPayload`, as with the built-in serializers. The echo sample uses the JSON adapter, and CI publishes it with Native AOT and warnings treated as errors, which covers the "zero trim and AOT warnings" exit criterion.
+
+### 9.3 Pooled messages (after rc.2)
+Two opt-in ways keep large requests, responses and commands from allocating a new array per message:
+
+- **`IIpcBufferSerializer<T>`** extends `IIpcSerializer<T>` with `Serialize(T, IBufferWriter<byte>)`. Wherever a serializer is accepted, WinIPC checks for it (an interface check, so it stays AOT safe) and serializes into a buffer rented from `ArrayPool<byte>.Shared`. The write loop returns the buffer once the frame is written, or once the session drops it. The JSON and Protobuf adapters implement it. Deserializing was already copy-free: serializers read the receive buffer in place.
+- **`IpcPayload` with `IpcSerializers.Payload`** is for raw bytes. A payload owns one pooled buffer.
+  - Sending a payload hands that buffer to WinIPC, which writes it as it is and returns it afterwards. This happens even when the send fails, and even when the client isn't connected.
+  - A received payload is the buffer the frame was read into: pooled for 16 KB and up, a fresh array below that. The handler or caller owns it and disposes it, or sends it on. Returning it from a handler echoes it without a copy.
+
+A 1 MB echo with `IpcPayload` allocates about 7 KB per call instead of about 2 MB, and runs in roughly half the time (BENCHMARKS.md). Events and stream messages still use `Serialize(T)`, because one event body is shared by every subscriber's queue.
 
 ---
 

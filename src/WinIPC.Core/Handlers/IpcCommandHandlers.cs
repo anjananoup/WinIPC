@@ -2,6 +2,8 @@ using System;
 using System.Collections.Concurrent;
 using System.Threading;
 using System.Threading.Tasks;
+using WinIPC.Protocol;
+using WinIPC.Sessions;
 
 namespace WinIPC;
 
@@ -57,7 +59,8 @@ public class IpcCommandHandlers
 
 internal abstract class CommandHandlerEntry
 {
-    public abstract Task InvokeAsync(ReadOnlyMemory<byte> payload, IpcCommandContext context, CancellationToken cancellationToken);
+    /// <summary>Deserializes the frame's payload (an <see cref="IpcPayload"/> takes its buffer) and runs the handler.</summary>
+    public abstract Task InvokeAsync(Frame frame, IpcCommandContext context, CancellationToken cancellationToken);
 }
 
 internal sealed class CommandHandlerEntry<T> : CommandHandlerEntry
@@ -71,9 +74,9 @@ internal sealed class CommandHandlerEntry<T> : CommandHandlerEntry
         _handler = handler;
     }
 
-    public override Task InvokeAsync(ReadOnlyMemory<byte> payload, IpcCommandContext context, CancellationToken cancellationToken)
+    public override Task InvokeAsync(Frame frame, IpcCommandContext context, CancellationToken cancellationToken)
     {
-        T message = _serializer.Deserialize(payload.Span);
+        T message = IpcSession.ReadBody(frame, new ArraySegment<byte>(frame.Payload, 0, frame.PayloadLength), _serializer);
         return _handler(message, context, cancellationToken);
     }
 }

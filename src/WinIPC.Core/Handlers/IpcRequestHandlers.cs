@@ -2,6 +2,8 @@ using System;
 using System.Collections.Concurrent;
 using System.Threading;
 using System.Threading.Tasks;
+using WinIPC.Protocol;
+using WinIPC.Sessions;
 
 namespace WinIPC;
 
@@ -87,7 +89,11 @@ internal abstract class RequestHandlerEntry
     public TimeSpan? Timeout { get; }
 
     /// <summary>Deserializes, runs the handler and serializes the response.</summary>
-    public abstract Task<byte[]> InvokeAsync(ReadOnlyMemory<byte> payload, IpcRequestContext context, CancellationToken cancellationToken);
+    /// <summary>
+    /// Deserializes the frame's payload (an <see cref="IpcPayload"/> takes its buffer), runs the handler and serializes
+    /// the response. The caller owns the returned body and must send or release it.
+    /// </summary>
+    public abstract Task<OutgoingBody> InvokeAsync(Frame frame, IpcRequestContext context, CancellationToken cancellationToken);
 }
 
 internal sealed class RequestHandlerEntry<TRequest, TResponse> : RequestHandlerEntry
@@ -108,12 +114,12 @@ internal sealed class RequestHandlerEntry<TRequest, TResponse> : RequestHandlerE
         _handler = handler;
     }
 
-    public override async Task<byte[]> InvokeAsync(ReadOnlyMemory<byte> payload, IpcRequestContext context, CancellationToken cancellationToken)
+    public override async Task<OutgoingBody> InvokeAsync(Frame frame, IpcRequestContext context, CancellationToken cancellationToken)
     {
         TRequest request;
         try
         {
-            request = _requestSerializer.Deserialize(payload.Span);
+            request = IpcSession.ReadBody(frame, new ArraySegment<byte>(frame.Payload, 0, frame.PayloadLength), _requestSerializer);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -124,7 +130,7 @@ internal sealed class RequestHandlerEntry<TRequest, TResponse> : RequestHandlerE
 
         try
         {
-            return _responseSerializer.Serialize(response);
+            return OutgoingBody.Create(response, _responseSerializer);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
