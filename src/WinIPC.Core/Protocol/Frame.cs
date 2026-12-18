@@ -46,7 +46,7 @@ internal sealed class Frame
     /// <summary>The payload's length. Equals Payload.Length unless the payload is a pooled buffer.</summary>
     public int PayloadLength { get; }
 
-    /// <summary>The payload as a span of exactly <see cref="PayloadLength"/> bytes.</summary>
+    /// <summary>The payload: exactly <see cref="PayloadLength"/> bytes of <see cref="Payload"/>.</summary>
     public ReadOnlyMemory<byte> Body => new(Payload, 0, PayloadLength);
 
     /// <summary>True when <see cref="Payload"/> came from a buffer pool and must be returned to it.</summary>

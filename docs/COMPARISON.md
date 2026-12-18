@@ -14,7 +14,7 @@ Where a claim is a judgement rather than a measurement, it says so. Corrections 
 
 | Library | Version | Model | License |
 |---|---|---|---|
-| **WinIPC** | 1.0.0-rc.1 | Request, Command, Event (pub/sub), file Stream; host and client | *not yet chosen* |
+| **WinIPC** | 1.0.0-rc.2 | Request, Command, Event (pub/sub), file Stream; host and client | *not yet chosen* |
 | [H.Pipes](https://github.com/HavenDV/H.Pipes) | 15.0.0 | Typed messages over a pipe; server with many clients | MIT |
 | [StreamJsonRpc](https://github.com/microsoft/vs-streamjsonrpc) | 2.26.154 | JSON-RPC 2.0 over any stream, calls both ways | MIT |
 | [GrpcDotNetNamedPipes](https://github.com/cyanfish/grpc-dotnet-namedpipes) | 3.1.0 | gRPC (unary and streaming) over named pipes, without ASP.NET Core | Apache-2.0 |
@@ -48,7 +48,7 @@ UiPath.Ipc, MessagePipe.Interprocess and TinyIpc are in the feature tables but w
 | Allowlist of apps (package family, publisher, signed exe, hash) | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Client verifies the host before sending | ✅ `TrustHosts` | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Mutual authentication with a secret | ✅ pre-shared key, parent-child, custom | ❌ | ❌ | ❌ | ✅ zero-knowledge password (with encryption) | ❌ | ❌ |
-| Per-message integrity, replay protection | ✅ HMAC-SHA256 with sequence numbers | ❌ | ❌ | ❌ | Encryption when Zk is on | ❌ | ❌ |
+| Per-message integrity, replay protection | ✅ AES-GCM or HMAC-SHA256 tags with sequence numbers | ❌ | ❌ | ❌ | Encryption when Zk is on | ❌ | ❌ |
 | Per-action permissions, runtime revocation | ✅ | ❌ | ❌ | (your interceptors) | ❌ | ❌ | ❌ |
 | PID reuse and handle theft checks | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Resource limits against a hostile peer | ✅ sizes, byte budget, counts, rate limits, handshake limits | Partial | Partial | gRPC limits | Partial | Partial | ❌ |
@@ -59,24 +59,25 @@ UiPath.Ipc, MessagePipe.Interprocess and TinyIpc are in the feature tables but w
 
 ## Performance
 
-Same echo workload for every library over real named pipes. Host and client run in one process on a GitHub Actions `windows-latest` runner (4 CPUs, Windows 10.0.26100, .NET 8). Each library uses the defaults its README shows, with the exceptions listed below. The table gives the range over two runs (`.github/workflows/comparison.yml`).
+Same echo workload for every library over real named pipes. Host and client run in one process on a GitHub Actions `windows-latest` runner (4 CPUs, Windows 10.0.26100, .NET 8). Each library uses the defaults its README shows, with the exceptions listed below. The harness first does an unreported warm-up run, then measures each library twice and reports the second pass. The table gives the range over two such runs (`.github/workflows/comparison.yml`). Runner speed varies between runs, so compare rows, not these numbers with other tables.
 
 | Library | Setup | 1 KB p50 | 1 KB p99 | 64 KB p50 | 1 MB p50 | Throughput, 64 in flight (256 B) |
 |---|---|---|---|---|---|---|
-| **WinIPC** | defaults: handshake, peer checks, per-frame HMAC | 113–114 µs | 200–245 µs | 527–540 µs | 4.7–5.0 ms | **65,000–119,000/s** |
-| **WinIPC** | per-frame HMAC off | 44–69 µs | 110–134 µs | 154–218 µs | 1.8–2.3 ms | **162,000–190,000/s** |
-| Raw `NamedPipeStream` | length prefix, async, no protocol (reference) | 75–81 µs | 144–167 µs | 115–177 µs | 1.2–1.4 ms | n/a |
-| H.Pipes | System.Text.Json formatter; message-based, so one echo at a time | 144–145 µs | 274–368 µs | 350–357 µs | 5.8 ms | n/a |
-| StreamJsonRpc | defaults (JSON, header-delimited) | 356–373 µs | 627–629 µs | 2.5 ms | 33 ms | 38,600–42,200/s |
-| GrpcDotNetNamedPipes | unary call, raw byte marshaller | 193–208 µs | 376–728 µs | 264–307 µs | **1.4–1.5 ms** | 9,800–10,000/s |
-| ServiceWire | synchronous proxy | **43 µs** | **88–89 µs** | **130–139 µs** | **1.2–1.7 ms** | n/a (one call at a time per client) |
+| **WinIPC** | defaults: handshake, peer checks, per-frame AES-GCM tag | 49–55 µs | 106–115 µs | 248–358 µs | 1.93 ms | **134,000–154,000/s** |
+| **WinIPC** | per-frame HMAC-SHA256 (what the .NET Framework build uses) | 47–48 µs | 92–129 µs | 406–409 µs | 2.8 ms | **160,000–181,000/s** |
+| **WinIPC** | per-frame integrity off | 43–44 µs | 120–122 µs | 171–179 µs | **1.14–1.15 ms** | **220,000–222,000/s** |
+| Raw `NamedPipeStream` | length prefix, async, no protocol (reference) | 73–74 µs | 160–170 µs | 167–173 µs | 0.89–0.92 ms | n/a |
+| H.Pipes | System.Text.Json formatter; message-based, so one echo at a time | 90–142 µs | 157–244 µs | 354–370 µs | 4.3–5.2 ms | n/a |
+| StreamJsonRpc | defaults (JSON, header-delimited) | 214–218 µs | 292–302 µs | 2.5 ms | 32 ms | 42,700–44,400/s |
+| GrpcDotNetNamedPipes | unary call, raw byte marshaller | 137–139 µs | 234–241 µs | 238–244 µs | 1.25–1.27 ms | 11,900–12,300/s |
+| ServiceWire | synchronous proxy | **36 µs** | **62–69 µs** | **89–105 µs** | 1.2–1.6 ms | n/a (one call at a time per client) |
 
-Not shown in the table: WinIPC's file streams move about 370 MB/s over pipes with SHA-256 verification, and its events reach about 300k/s to one subscriber (BENCHMARKS.md). None of the other request/response libraries has an equivalent.
+Not shown in the table: WinIPC's file streams move 400–550 MB/s over pipes with SHA-256 verification, and its events reach 400–600k/s to one subscriber (BENCHMARKS.md). None of the other request/response libraries has an equivalent.
 
 **Reading the numbers.**
-- **Many calls in flight:** WinIPC has the highest throughput, about 3× StreamJsonRpc and 10× gRPC over pipes. Batched writes, read-ahead and one pipe per session pay off here.
-- **Small calls one at a time:** ServiceWire is fastest. It uses blocking synchronous I/O with no async hops, at the cost of concurrency and AOT. WinIPC without HMAC is about as fast. With HMAC, WinIPC is in the same range as H.Pipes and faster than gRPC and StreamJsonRpc.
-- **Large single requests (64 KB–1 MB):** WinIPC with its default HMAC is slower than gRPC and ServiceWire, about 5 ms vs 1.2–1.7 ms at 1 MB. Two costs add up. HMAC-SHA256 runs over the payload in both directions, about 4 × 1 MB per round trip. On top of that, payloads are copied on the large object heap. WinIPC's answer for bulk data is its stream API, but this is a real weakness of the request path and the first thing to improve (see below).
+- **Many calls in flight:** WinIPC has the highest throughput, about 3–4× StreamJsonRpc and over 10× gRPC over pipes. Batched writes, read-ahead and one pipe per session pay off here. The gap between WinIPC's AES-GCM and HMAC rows here comes from the order they ran in: in a run that interleaved the variants twice each, AES-GCM reached 179–186k/s and HMAC 170–181k/s.
+- **Small calls one at a time:** ServiceWire is fastest. It uses blocking synchronous I/O with no async hops, at the cost of concurrency and AOT. WinIPC comes next with every integrity setting, ahead of H.Pipes, gRPC and StreamJsonRpc.
+- **Large single requests (64 KB–1 MB):** rc.1 was 3.5–4× slower than the raw pipe at 1 MB, and behind gRPC and ServiceWire. In rc.2 the default is about 2.1× the raw pipe (1.9 ms), within about 0.7 ms of gRPC and ServiceWire. With integrity off it matches them. The remaining cost is the AES-GCM tag (about 0.1 ms per MB per side) and the two arrays the byte serializer hands to user code. The other copies and allocations are gone (BENCHMARKS.md).
 - **The raw-pipe row is a reference, not a floor.** It uses plain async reads, and both ServiceWire (synchronous) and WinIPC (batching, read-ahead) beat it in places.
 
 ## Other factors
@@ -105,11 +106,11 @@ Not shown in the table: WinIPC's file streams move about 370 MB/s over pipes wit
 **Choose something else when:**
 - you need typed interface proxies today: StreamJsonRpc, UiPath.Ipc, ServiceWire;
 - you need cross-language peers: StreamJsonRpc, or gRPC;
-- the lowest single-call latency for large payloads matters more than security and AOT: ServiceWire or gRPC;
+- the lowest single-call latency matters more than security, concurrency and AOT: ServiceWire;
 - you need a dead-simple message channel between your own trusted apps: H.Pipes;
 - you need serverless broadcast of small messages: TinyIpc.
 
 **Improvements this comparison points to for WinIPC:**
-1. A pooled, copy-free request path for large payloads, plus a faster MAC option, to close the 64 KB–1 MB gap.
+1. ~~A pooled, copy-free request path for large payloads, plus a faster MAC option~~: done in rc.2 (pooled buffers, no-copy writes, AES-GCM tags). A serializer API that writes into pooled buffers would remove the last two copies.
 2. Typed proxies through the planned source generator.
 3. A license before the 1.0 release.
