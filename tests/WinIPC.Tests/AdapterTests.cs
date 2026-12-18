@@ -106,6 +106,34 @@ public class AdapterTests
         Assert.False(logger.IsEnabled(IpcLogLevel.None));
     }
 
+    [Fact]
+    public async Task A_throwing_logging_provider_never_breaks_the_library()
+    {
+        var logger = new IpcMicrosoftLogger(new ThrowingLogger());
+        Assert.False(logger.IsEnabled(IpcLogLevel.Error));
+        logger.Log(IpcLogLevel.Error, 1, "boom", new InvalidOperationException());
+
+        var transport = new InMemoryTransport();
+        using IpcHost host = new IpcHostBuilder("throwing-log").UseInMemory(transport).UseLogger(logger).Build();
+        host.Requests.Handle("echo", IpcSerializers.Utf8String, IpcSerializers.Utf8String, (string s, IpcRequestContext _) => s);
+        await host.StartAsync();
+        using IpcClient client = new IpcClientBuilder("throwing-log").UseInMemory(transport).UseLogger(logger).Build();
+        await client.ConnectAsync();
+        IpcResult<string> result = await client.Requests.SendAsync("echo", "ok", IpcSerializers.Utf8String, IpcSerializers.Utf8String);
+        Assert.Equal("ok", result.Value);
+    }
+
+    private sealed class ThrowingLogger : ILogger
+    {
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => throw new InvalidOperationException();
+
+        public bool IsEnabled(LogLevel logLevel) => throw new InvalidOperationException("provider failed");
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            => throw new InvalidOperationException("provider failed");
+    }
+
     private sealed class ListLoggerFactory : ILoggerFactory
     {
         private readonly LogLevel _minimum;

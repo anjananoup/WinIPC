@@ -26,7 +26,24 @@ public sealed class IpcMicrosoftLogger : IIpcLogger
     }
 
     /// <inheritdoc />
-    public bool IsEnabled(IpcLogLevel level) => level != IpcLogLevel.None && _logger.IsEnabled(Map(level));
+    public bool IsEnabled(IpcLogLevel level)
+    {
+        if (level == IpcLogLevel.None)
+        {
+            return false;
+        }
+
+        try
+        {
+            return _logger.IsEnabled(Map(level));
+        }
+#pragma warning disable CA1031 // IIpcLogger implementations must not throw.
+        catch
+        {
+            return false;
+        }
+#pragma warning restore CA1031
+    }
 
     /// <inheritdoc />
     public void Log(IpcLogLevel level, int eventId, string message, Exception? exception = null)
