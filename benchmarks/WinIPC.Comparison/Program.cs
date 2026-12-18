@@ -549,6 +549,11 @@ public sealed class MessagePipeEchoHandler : IAsyncRequestHandler<byte[], byte[]
 
 internal static class MessagePipeSetup
 {
+    // Disposing a container stops its NamedPipeWorker, whose receive loop then fails with an OperationCanceledException
+    // that nothing observes, and that crashed the process on Windows (MessagePipe.Interprocess 1.8.2). So containers stay
+    // open until the process exits, referenced here so the GC can't finalize their pipes either.
+    private static readonly List<ServiceProvider> KeptOpen = new();
+
     /// <summary>One DI container per side, as two processes would have; the server side listens on the pipe.</summary>
     public static ServiceProvider Create(string pipeName, bool server)
     {
@@ -557,6 +562,11 @@ internal static class MessagePipeSetup
         // AddAsyncRequestHandler, so the defaults are kept.
         services.AddMessagePipe().AddNamedPipeInterprocess(pipeName, o => o.HostAsServer = server);
         ServiceProvider provider = services.BuildServiceProvider();
+        lock (KeptOpen)
+        {
+            KeptOpen.Add(provider);
+        }
+
         if (server)
         {
             _ = provider.GetRequiredService<NamedPipeWorker>(); // starts the receiver
@@ -588,18 +598,7 @@ internal sealed class MessagePipeSubject : ISubject
 
     public async Task<byte[]> EchoAsync(byte[] body) => await _remote!.InvokeAsync(body).ConfigureAwait(false);
 
-    public async ValueTask DisposeAsync()
-    {
-        if (_client is not null)
-        {
-            await _client.DisposeAsync();
-        }
-
-        if (_server is not null)
-        {
-            await _server.DisposeAsync();
-        }
-    }
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask; // see MessagePipeSetup: containers stay open
 }
 
 internal sealed class MessagePipeBroadcastSubject : IBroadcastSubject
@@ -626,19 +625,10 @@ internal sealed class MessagePipeBroadcastSubject : IBroadcastSubject
 
     public async ValueTask DisposeAsync()
     {
+        // Only the subscription; the containers stay open (see MessagePipeSetup).
         if (_subscription is not null)
         {
             await _subscription.DisposeAsync();
-        }
-
-        if (_client is not null)
-        {
-            await _client.DisposeAsync();
-        }
-
-        if (_server is not null)
-        {
-            await _server.DisposeAsync();
         }
     }
 }
