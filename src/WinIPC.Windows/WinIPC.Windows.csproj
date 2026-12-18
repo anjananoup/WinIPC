@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>WinIPC.Windows</RootNamespace>
+    <Description>Windows named pipe transport for WinIPC, created through P/Invoke with baseline protections.</Description>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\WinIPC.Core\WinIPC.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="WinIPC.Tests" />
+  </ItemGroup>
+</Project>
