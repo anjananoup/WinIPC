@@ -13,6 +13,9 @@ using Grpc.Core;
 using GrpcDotNetNamedPipes;
 using H.Formatters;
 using H.Pipes;
+using MessagePipe;
+using MessagePipe.Interprocess.Workers;
+using Microsoft.Extensions.DependencyInjection;
 using ServiceWire.NamedPipes;
 using StreamJsonRpc;
 using WinIPC;
@@ -24,6 +27,7 @@ using WinIPC.Windows;
 // Each library is used with the defaults its README shows, except where a default is unsafe or unavailable on .NET 8
 // (noted in the output).
 
+AppDomain.CurrentDomain.UnhandledException += (_, e) => Console.Error.WriteLine("Unhandled exception in a library's background work: " + e.ExceptionObject);
 bool pipes = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) || args.Contains("--unix-pipes");
 string? only = args.FirstOrDefault(a => !a.StartsWith("--", StringComparison.Ordinal));
 Console.WriteLine($"IPC comparison: {RuntimeInformation.OSDescription}, {RuntimeInformation.FrameworkDescription}, {Environment.ProcessorCount} CPUs");
@@ -44,6 +48,7 @@ subjects.Add(new HPipesSubject());
 subjects.Add(new StreamJsonRpcSubject());
 subjects.Add(new GrpcNamedPipesSubject());
 subjects.Add(new ServiceWireSubject());
+subjects.Add(new MessagePipeSubject());
 
 // An unreported warm-up run first. Whatever runs first in a process is slower (JIT, thread pool growth), and in an
 // interleaved run that effect was larger than the differences being measured.
@@ -77,7 +82,18 @@ foreach (ISubject subject in subjects.Where(s => only is null || s.Name.Contains
             small = await Latency(subject, 1024, 5000);
             medium = await Latency(subject, 64 * 1024, 1000);
             large = await Latency(subject, 1024 * 1024, 100);
-            throughput = subject.SupportsConcurrency ? Rate(await Throughput(subject)) : throughput;
+            if (subject.SupportsConcurrency)
+            {
+                Task<double> run = Throughput(subject);
+                if (await Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds(60))) != run)
+                {
+                    // Report it and stop: calls still pending would distort another pass.
+                    throughput = "did not complete: concurrent calls hung (60 s)";
+                    break;
+                }
+
+                throughput = Rate(await run);
+            }
         }
 
         Console.WriteLine($"| {subject.Name} | {subject.Setup} | {Us(small.p50)} | {Us(small.p99)} | {Us(medium.p50)} | {Us(large.p50)} | {throughput} |");
@@ -90,6 +106,18 @@ foreach (ISubject subject in subjects.Where(s => only is null || s.Name.Contains
     {
         await subject.DisposeAsync();
     }
+}
+
+// Broadcast to one subscriber. TinyIpc is measured by WinIPC.Comparison.TinyIpc: its packages would change this one's.
+if (only is null || only.Contains("event", StringComparison.OrdinalIgnoreCase) || only.Contains("broadcast", StringComparison.OrdinalIgnoreCase))
+{
+    Broadcast.PrintHeader();
+    if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+    {
+        await Broadcast.RunAsync(new WinIpcBroadcastSubject());
+    }
+
+    await Broadcast.RunAsync(new MessagePipeBroadcastSubject());
 }
 
 static async Task<(double P50, double P99)> Latency(ISubject subject, int size, int count)
@@ -508,5 +536,99 @@ internal sealed class ServiceWireSubject : ISubject
         _client?.Dispose();
         _host?.Close();
         return ValueTask.CompletedTask;
+    }
+}
+
+// ---------------------------------------------------------------- MessagePipe.Interprocess (DI-based; named pipe worker)
+
+/// <summary>The request handler MessagePipe's server resolves for remote requests.</summary>
+public sealed class MessagePipeEchoHandler : IAsyncRequestHandler<byte[], byte[]>
+{
+    public ValueTask<byte[]> InvokeAsync(byte[] request, CancellationToken cancellationToken = default) => new(request);
+}
+
+internal static class MessagePipeSetup
+{
+    // Disposing a container stops its NamedPipeWorker, whose receive loop then fails with an OperationCanceledException
+    // that nothing observes, and that crashed the process on Windows (MessagePipe.Interprocess 1.8.2). So containers stay
+    // open until the process exits, referenced here so the GC can't finalize their pipes either.
+    private static readonly List<ServiceProvider> KeptOpen = new();
+
+    /// <summary>One DI container per side, as two processes would have; the server side listens on the pipe.</summary>
+    public static ServiceProvider Create(string pipeName, bool server)
+    {
+        var services = new ServiceCollection();
+        // Remote requests find their handler only through MessagePipe's assembly scan (its default), not through
+        // AddAsyncRequestHandler, so the defaults are kept.
+        services.AddMessagePipe().AddNamedPipeInterprocess(pipeName, o => o.HostAsServer = server);
+        ServiceProvider provider = services.BuildServiceProvider();
+        lock (KeptOpen)
+        {
+            KeptOpen.Add(provider);
+        }
+
+        if (server)
+        {
+            _ = provider.GetRequiredService<NamedPipeWorker>(); // starts the receiver
+        }
+
+        return provider;
+    }
+}
+
+internal sealed class MessagePipeSubject : ISubject
+{
+    private ServiceProvider? _server;
+    private ServiceProvider? _client;
+    private IRemoteRequestHandler<byte[], byte[]>? _remote;
+
+    public string Name => "MessagePipe.Interprocess 1.8.2";
+
+    public string Setup => "IRemoteRequestHandler over a named pipe, MessagePack (its only serializer), handlers found by its default assembly scan";
+
+    public bool SupportsConcurrency => true;
+
+    public Task StartAsync(string pipeName)
+    {
+        _server = MessagePipeSetup.Create(pipeName, server: true);
+        _client = MessagePipeSetup.Create(pipeName, server: false);
+        _remote = _client.GetRequiredService<IRemoteRequestHandler<byte[], byte[]>>();
+        return Task.CompletedTask;
+    }
+
+    public async Task<byte[]> EchoAsync(byte[] body) => await _remote!.InvokeAsync(body).ConfigureAwait(false);
+
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask; // see MessagePipeSetup: containers stay open
+}
+
+internal sealed class MessagePipeBroadcastSubject : IBroadcastSubject
+{
+    private ServiceProvider? _server;
+    private ServiceProvider? _client;
+    private IDistributedPublisher<string, byte[]>? _publisher;
+    private IAsyncDisposable? _subscription;
+
+    public string Name => "MessagePipe.Interprocess 1.8.2";
+
+    public string Setup => "IDistributedPublisher/Subscriber over a named pipe (the client publishes, the server side subscribes), MessagePack";
+
+    public async Task StartAsync(string channel, Action<int> received)
+    {
+        _server = MessagePipeSetup.Create(channel, server: true);
+        _client = MessagePipeSetup.Create(channel, server: false);
+        IDistributedSubscriber<string, byte[]> subscriber = _server.GetRequiredService<IDistributedSubscriber<string, byte[]>>();
+        _subscription = await subscriber.SubscribeAsync("bench", (byte[] body) => received(body.Length));
+        _publisher = _client.GetRequiredService<IDistributedPublisher<string, byte[]>>();
+    }
+
+    public async Task PublishAsync(byte[] body) => await _publisher!.PublishAsync("bench", body).ConfigureAwait(false);
+
+    public async ValueTask DisposeAsync()
+    {
+        // Only the subscription; the containers stay open (see MessagePipeSetup).
+        if (_subscription is not null)
+        {
+            await _subscription.DisposeAsync();
+        }
     }
 }
