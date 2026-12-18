@@ -102,7 +102,7 @@ public sealed class IpcClient : IDisposable
 
     private void OnSessionDisconnected(object? sender, IpcDisconnectedEventArgs e)
     {
-        Events.Reset();
+        Events.Reset(e.Session);
         EventHandler<IpcDisconnectedEventArgs>? handler = Disconnected;
         if (handler is null)
         {

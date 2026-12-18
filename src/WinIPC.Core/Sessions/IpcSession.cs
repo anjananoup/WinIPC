@@ -1238,8 +1238,11 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                 _logger.Write(IpcLogLevel.Debug, IpcEventIds.EventDropped, $"Dropped an event on '{topic}' for {Peer}: {limit} events already queued.");
                 return false;
             case EventEnqueueResult.Overflow:
+                // Stop queuing now, but close on the thread pool: the caller holds the topic's lock, and closing runs
+                // the app's Disconnected handlers.
+                _eventOutbox.Close();
                 _logger.Write(IpcLogLevel.Warning, IpcEventIds.SlowConsumerDisconnected, $"Closing session {Id} with {Peer}: more than {limit} events queued on '{topic}'.");
-                Close(IpcDisconnectReason.SlowConsumer, null);
+                ThreadPool.QueueUserWorkItem(static state => ((IpcSession)state!).Close(IpcDisconnectReason.SlowConsumer, null), this);
                 return false;
             default:
                 return false;

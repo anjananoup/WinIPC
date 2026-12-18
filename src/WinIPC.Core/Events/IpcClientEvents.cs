@@ -23,6 +23,9 @@ public sealed class IpcClientEvents : IIpcEventEndpoint
     // Topic → the Subscribe exchange with the current session (pending or done). Missing: not subscribed on the host.
     private readonly Dictionary<string, Task<IpcResult>> _remote = new(StringComparer.Ordinal);
 
+    // The session the entries in _remote belong to.
+    private IpcSession? _remoteSession;
+
     internal IpcClientEvents(IpcClient client, IpcClientOptions options)
     {
         _client = client;
@@ -113,7 +116,15 @@ public sealed class IpcClientEvents : IIpcEventEndpoint
     /// <summary>Sends Subscribe on the current session. Call with the lock held.</summary>
     private Task<IpcResult> StartSubscribe(string topic)
     {
-        Task<IpcResult> remote = _client.CurrentSession is IpcSession session
+        var session = _client.CurrentSession as IpcSession;
+        if (!ReferenceEquals(session, _remoteSession))
+        {
+            // Entries from an earlier session are stale.
+            _remote.Clear();
+            _remoteSession = session;
+        }
+
+        Task<IpcResult> remote = session is not null
             ? session.SubscribeRemoteAsync(topic, CancellationToken.None)
             : Task.FromResult(new IpcResult(IpcStatus.Disconnected, IpcErrorCodes.None, "The client is not connected."));
         _remote[topic] = remote;
@@ -198,12 +209,17 @@ public sealed class IpcClientEvents : IIpcEventEndpoint
         }
     }
 
-    /// <summary>The session ended: nothing is subscribed on the host any more.</summary>
-    internal void Reset()
+    /// <summary>A session ended: nothing is subscribed on the host through it any more.</summary>
+    internal void Reset(IIpcSession session)
     {
         lock (_lock)
         {
-            _remote.Clear();
+            // A late callback from an old session must not wipe the new session's entries.
+            if (ReferenceEquals(session, _remoteSession))
+            {
+                _remote.Clear();
+                _remoteSession = null;
+            }
         }
     }
 
@@ -222,7 +238,7 @@ public sealed class IpcClientEvents : IIpcEventEndpoint
     {
         lock (_lock)
         {
-            if (!_remote.Remove(frame.Action))
+            if (!ReferenceEquals(session, _remoteSession) || !_remote.Remove(frame.Action))
             {
                 return;
             }
