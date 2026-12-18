@@ -119,7 +119,7 @@ public class PipeSecurityTests
     [InlineData("default", false)]
     [InlineData("user", false)]
     [InlineData("low", true)]
-    [InlineData("packages", true)]
+    [InlineData("packages", false)] // Windows denies plain Low-IL tokens once the DACL names a real package SID.
     public async Task Low_integrity_clients_are_admitted_only_when_the_label_allows_it(string mode, bool admitted)
     {
         string name = NewPipeName();
@@ -136,20 +136,42 @@ public class PipeSecurityTests
         Assert.True(error == (admitted ? 0 : NativeMethods.ERROR_ACCESS_DENIED), $"Win32 error {error} for {mode}; pipe security: {sddl}");
     }
 
-    // TEMP diagnostic
     [WindowsTheory]
-    [InlineData("D:P(D;;GA;;;NU)(A;;GA;;;{self})(A;;0x12019b;;;S-1-15-2-2180570936-3062785746-3995904878-2516963552-3720946725-2849745744-877941026)S:(ML;;NWNR;;;LW)")]
-    [InlineData("D:P(A;;GA;;;{self})(A;;0x12019b;;;S-1-15-2-2180570936-3062785746-3995904878-2516963552-3720946725-2849745744-877941026)S:(ML;;NWNR;;;LW)")]
-    [InlineData("D:P(D;;GA;;;NU)(A;;GA;;;{self})(A;;0x12019b;;;S-1-15-2-1)S:(ML;;NWNR;;;LW)")]
-    [InlineData("D:P(D;;GA;;;NU)(A;;GA;;;{self})S:(ML;;NWNR;;;LW)")]
-    [InlineData("D:P(D;;GA;;;NU)(A;;GA;;;{self})(A;;0x12019b;;;IU)S:(ML;;NWNR;;;LW)")]
-    public async Task Diag_low_probe(string template)
+    [InlineData("WinIPC.Test_8wekyb3d8bbwe", true)]
+    [InlineData("Other.App_8wekyb3d8bbwe", false)]
+    [InlineData(null, false)]
+    public async Task AppContainer_clients_are_admitted_only_for_allowed_packages(string? allowed, bool admitted)
     {
         string name = NewPipeName();
-        using IpcHost host = await StartHostAsync(name, PipeAccess.Sddl(template.Replace("{self}", SelfSid())));
-        int error = LowIntegrityProbe.TryOpen(name);
-        Assert.True(error == 0, $"DIAG error {error} for {template}");
-        Assert.Fail("DIAGOK " + template);
+        PipeAccess access = allowed is null ? PipeAccess.CurrentUser() : PipeAccess.CurrentUser().AllowPackages(allowed);
+        using IpcHost host = await StartHostAsync(name, access);
+
+        int error = LowIntegrityProbe.TryOpenAsAppContainer(name, WindowsSecurity.DerivePackageSid("WinIPC.Test_8wekyb3d8bbwe"));
+        Assert.True(error == (admitted ? 0 : NativeMethods.ERROR_ACCESS_DENIED), $"Win32 error {error}; pipe security: {ReadPipeSddl(name)}");
+    }
+
+    [WindowsFact]
+    public async Task Host_reads_an_AppContainer_client_identity()
+    {
+        string name = NewPipeName();
+        string packageSid = WindowsSecurity.DerivePackageSid("WinIPC.Test_8wekyb3d8bbwe");
+        using IpcHost host = new IpcHostBuilder(name).UseNamedPipes(o => o.Access = PipeAccess.CurrentUser().AllowPackages("WinIPC.Test_8wekyb3d8bbwe")).Build();
+        var seen = new TaskCompletionSource<PeerIdentity>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.PeerConnected += (_, e) => seen.TrySetResult(e.Session.Peer.Identity);
+        await host.StartAsync();
+
+        // The pipe is opened (and the client's identity captured) synchronously on the impersonating thread.
+        using IpcClient client = new IpcClientBuilder(name).UseNamedPipes().Build();
+        LowIntegrityProbe.RunImpersonating(packageSid, () =>
+        {
+            client.ConnectAsync().GetAwaiter().GetResult();
+            return 0;
+        });
+
+        PeerIdentity id = await seen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(id.IsAppContainer);
+        Assert.Equal(packageSid, id.AppContainerSid);
+        Assert.Equal(IpcIntegrityLevel.Low, id.IntegrityLevel);
     }
 
     [WindowsFact]
