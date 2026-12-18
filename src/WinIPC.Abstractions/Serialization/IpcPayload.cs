@@ -64,10 +64,13 @@ public sealed class IpcPayload : IDisposable
         return payload;
     }
 
-    /// <summary>Wraps an array you own, without copying it. Nothing is returned to a pool when it is disposed.</summary>
+    /// <summary>
+    /// Wraps an array you own, without copying it. Nothing is returned to a pool when it is disposed. When you send it,
+    /// WinIPC reads the array until the send call completes: don't change it before then.
+    /// </summary>
     public static IpcPayload Wrap(byte[] array) => Wrap(array, 0, array?.Length ?? 0);
 
-    /// <summary>Wraps part of an array you own, without copying it. Nothing is returned to a pool when it is disposed.</summary>
+    /// <summary>Wraps part of an array you own, without copying it. See <see cref="Wrap(byte[])"/>.</summary>
     public static IpcPayload Wrap(byte[] array, int offset, int length)
     {
         if (array is null)

@@ -46,6 +46,24 @@ With four threads tagging at once (separate keys), the per-frame costs stay abou
 
 In the comparison harness, measured against a raw `NamedPipeStream` echo in the same run, a 1 MB request took 3.5–4× the raw pipe's time in rc.1. In rc.2 it takes about 2.1× with the default AES-GCM tags, about 3× with HMAC, and about 1.25× with integrity off.
 
+## Pooled messages with `IpcPayload` (after rc.2)
+
+`latency --pipes` and `latency --pipes --payload` in one CI run (GitHub Actions `windows-latest`, default AES-GCM tags). This runner was slower than the one in the table above, so compare the two columns with each other, not with that table.
+
+| Echo | `byte[]` (`IpcSerializers.Bytes`) | `IpcPayload` (`IpcSerializers.Payload`) |
+|---|---|---|
+| 1 KB, p50 / allocated per request | 64 µs / 9.7 KB | 64 µs / 7.9 KB |
+| 64 KB, p50 / allocated per request | 284 µs / 135 KB | 244 µs / 7.7 KB |
+| 1 MB, p50 / p99 | 2.84 / 4.46 ms | 2.26 / 2.63 ms |
+| 1 MB, allocated per request | 2,083 KB | 40 KB |
+
+With byte arrays, each 1 MB echo allocates two 1 MB arrays, one per side, for the serializer to hand to user code. Those land on the large object heap and cause gen2 collections. With `IpcPayload`:
+- the request is written from the caller's buffer;
+- the host receives it in the pooled buffer it was read into and returns that same buffer as the response;
+- the client gets the response in another pooled buffer.
+
+On a local Unix-socket transport, the same change took a 1 MB echo from about 2 ms to 1.35 ms and an 8 MB echo from 21 ms to 11–12 ms. Serializers that implement `IIpcBufferSerializer<T>`, such as the JSON and Protobuf adapters, skip the send-side array in the same way. The in-memory transport copies every write, so it doesn't show the difference.
+
 ## Named pipes on Windows (1.0.0-rc.1, before the large-message work)
 
 Same runner type, HMAC on. "Before" is the same benchmark before the Phase 7 pipe fixes (no flush per frame, read-ahead buffer, write coalescing; see SECURITY.md finding 2).
