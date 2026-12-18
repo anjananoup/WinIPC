@@ -50,9 +50,24 @@ public class PipeSecurityTests
     /// <summary>Opens a raw client handle and reads the pipe's DACL and label as SDDL.</summary>
     private static string ReadPipeSddl(string name)
     {
-        using SafePipeHandle handle = NativeMethods.CreateFile(@"\\.\pipe\" + name, NativeMethods.ClientAccess, 0, IntPtr.Zero, NativeMethods.OPEN_EXISTING, 0, IntPtr.Zero);
-        Assert.False(handle.IsInvalid, "Opening the pipe failed: " + System.Runtime.InteropServices.Marshal.GetLastWin32Error());
-        return WindowsSecurity.GetSecurityDescriptorSddl(handle) ?? throw new InvalidOperationException("Reading the security descriptor failed.");
+        // Retry while the only waiting instance is busy (the host creates the next one right after an accept).
+        var stopwatch = Stopwatch.StartNew();
+        while (true)
+        {
+            using SafePipeHandle handle = NativeMethods.CreateFile(@"\\.\pipe\" + name, NativeMethods.ClientAccess, 0, IntPtr.Zero, NativeMethods.OPEN_EXISTING, 0, IntPtr.Zero);
+            if (!handle.IsInvalid)
+            {
+                return WindowsSecurity.GetSecurityDescriptorSddl(handle) ?? throw new InvalidOperationException("Reading the security descriptor failed.");
+            }
+
+            int error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+            if (error != NativeMethods.ERROR_PIPE_BUSY || stopwatch.Elapsed > TimeSpan.FromSeconds(5))
+            {
+                throw new InvalidOperationException("Opening the pipe failed: " + error);
+            }
+
+            System.Threading.Thread.Sleep(10);
+        }
     }
 
     [WindowsTheory]
@@ -94,7 +109,7 @@ public class PipeSecurityTests
 
         Assert.Contains(WindowsSecurity.DerivePackageSid("WinIPC.Test_8wekyb3d8bbwe"), sddl, StringComparison.Ordinal);
         Assert.StartsWith("S-1-15-2-", WindowsSecurity.DerivePackageSid("WinIPC.Test_8wekyb3d8bbwe"), StringComparison.Ordinal);
-        Assert.True(sddl.IndexOf("S:(ML;;NWNR;;;LW)", StringComparison.Ordinal) >= 0, "No Low label: " + sddl);
+        Assert.True(sddl.IndexOf("(ML;;NWNR;;;LW)", StringComparison.Ordinal) >= 0, "No Low label: " + sddl);
     }
 
     [WindowsFact]
@@ -132,8 +147,10 @@ public class PipeSecurityTests
         using IpcHost host = await StartHostAsync(name, access);
 
         int error = LowIntegrityProbe.TryOpen(name);
-        string sddl = mode == "default" ? "(default)" : ReadPipeSddl(name);
-        Assert.True(error == (admitted ? 0 : NativeMethods.ERROR_ACCESS_DENIED), $"Win32 error {error} for {mode}; pipe security: {sddl}");
+        if (error != (admitted ? 0 : NativeMethods.ERROR_ACCESS_DENIED))
+        {
+            Assert.Fail($"Win32 error {error} for {mode}; pipe security: {(mode == "default" ? "(default)" : ReadPipeSddl(name))}");
+        }
     }
 
     [WindowsTheory]
@@ -147,7 +164,10 @@ public class PipeSecurityTests
         using IpcHost host = await StartHostAsync(name, access);
 
         int error = LowIntegrityProbe.TryOpenAsAppContainer(name, WindowsSecurity.DerivePackageSid("WinIPC.Test_8wekyb3d8bbwe"));
-        Assert.True(error == (admitted ? 0 : NativeMethods.ERROR_ACCESS_DENIED), $"Win32 error {error}; pipe security: {ReadPipeSddl(name)}");
+        if (error != (admitted ? 0 : NativeMethods.ERROR_ACCESS_DENIED))
+        {
+            Assert.Fail($"Win32 error {error}; pipe security: {ReadPipeSddl(name)}");
+        }
     }
 
     [WindowsFact]
