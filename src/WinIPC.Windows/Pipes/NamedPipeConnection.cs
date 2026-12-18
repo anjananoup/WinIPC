@@ -23,7 +23,7 @@ internal sealed class NamedPipeConnection : IIpcConnection, IIpcPeerInspector, I
 
     public NamedPipeConnection(Stream stream, SafePipeHandle pipe, bool isServer, IpcPeerInfo peer)
     {
-        Stream = stream;
+        Stream = new PipeConnectionStream(stream);
         _pipe = pipe;
         _isServer = isServer;
         Peer = peer;

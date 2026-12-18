@@ -8,18 +8,33 @@ A secure, Native-AOT-friendly inter-process communication library for Windows, t
 - Pluggable logging (`IIpcLogger`) with no logging dependency
 - No reflection: works with Native AOT and trimming
 
-See [docs/DESIGN.md](docs/DESIGN.md) for the full design.
+Documentation:
+
+- [docs/DESIGN.md](docs/DESIGN.md): design, API overview and roadmap
+- [docs/SECURITY.md](docs/SECURITY.md): threat model, known limits and the security review
+- [docs/PROTOCOL.md](docs/PROTOCOL.md): the wire protocol, byte by byte
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md): measured latency, throughput and file transfer speed
 
 ## Status
 
-Alpha. **Phases 1–6 are done**: framing, sessions, Request and Command, keep-alive, logging, the in-memory transport, the named pipe transport with baseline protections, pipe permissions (`PipeAccess`), OS-verified peer identity (`PeerIdentity`), allowed-app rules, trusted hosts, per-action permissions, handshake modes (OS identity, pre-shared key, parent-child, custom), per-frame HMAC, security presets and broadcast events (topics with per-topic access, sticky values, slow-consumer policies and rate limits) and file transfer over a separate stream connection (2 MB chunks, flow control, SHA-256 verification, safe file names, overwrite policies, resume).
-Hardening (Phase 7) comes next (see the roadmap in the design doc).
+Release candidate for 1.0. **All v1 phases (0–7) are done**:
+
+- **Core:** framing, sessions, Request and Command, keep-alive, logging, the in-memory transport.
+- **Transport and identity:** the named pipe transport with baseline protections, pipe permissions (`PipeAccess`), OS-verified peer identity (`PeerIdentity`).
+- **Security:** allowed-app rules, trusted hosts, per-action permissions, handshake modes (OS identity, pre-shared key, parent-child, custom), per-frame HMAC, security presets.
+- **Events:** topics with per-topic access, sticky values, slow-consumer policies and rate limits.
+- **File transfer:** a separate stream connection, 2 MB chunks, flow control, SHA-256 verification, safe file names, overwrite policies, resume.
+- **Adapters:** System.Text.Json (source-generated), Protobuf and Microsoft.Extensions.Logging.
+- **Hardening:** fuzzing in CI, benchmarks, a wire protocol spec and a security review.
 
 | Package | Contents |
 |---|---|
 | `WinIPC.Abstractions` | Contracts: logger, serializers, transports, results, contexts |
 | `WinIPC.Core` | Protocol, host, client, request and command dispatch, in-memory transport |
 | `WinIPC.Windows` | Named pipe transport (Windows only) |
+| `WinIPC.Serialization.SystemTextJson` | `IpcJson.Serializer(...)` from source-generated `JsonTypeInfo<T>` |
+| `WinIPC.Serialization.Protobuf` | `IpcProtobuf.Serializer(...)` from a generated `MessageParser<T>` |
+| `WinIPC.Extensions.Logging` | `UseMicrosoftLogging(loggerFactory)` |
 
 ## Quick start
 
@@ -69,6 +84,7 @@ var host = new IpcHostBuilder("my-app").UseMicrosoftLogging(loggerFactory).Build
 dotnet build WinIPC.sln
 dotnet test WinIPC.sln
 dotnet run --project samples/WinIPC.Samples.Echo -- demo
+dotnet run -c Release --project benchmarks/WinIPC.Benchmarks -- all            # add --pipes on Windows
 ```
 
 Named pipe tests and .NET Framework 4.8 tests run on Windows only; CI runs them on `windows-latest`.

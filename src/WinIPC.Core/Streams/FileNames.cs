@@ -12,9 +12,9 @@ internal static class FileNames
 
     private static readonly string[] Reserved =
     {
-        "CON", "PRN", "AUX", "NUL",
-        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+        "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "COM\u00B9", "COM\u00B2", "COM\u00B3",
+        "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT\u00B9", "LPT\u00B2", "LPT\u00B3",
     };
 
     /// <summary>
@@ -87,7 +87,13 @@ internal static class FileNames
                 extension = string.Empty;
             }
 
-            name = name.Substring(0, MaxLength - extension.Length).TrimEnd('.', ' ') + extension;
+            int keep = MaxLength - extension.Length;
+            if (char.IsHighSurrogate(name[keep - 1]))
+            {
+                keep--; // don't cut a character in half
+            }
+
+            name = name.Substring(0, keep).TrimEnd('.', ' ') + extension;
         }
 
         return name;

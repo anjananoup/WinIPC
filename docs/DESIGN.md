@@ -1,8 +1,13 @@
-# WinIPC: Design (rev 4)
+# WinIPC: Design (rev 5)
 
 WinIPC is a Windows inter-process communication library for **.NET Standard 2.0** (with a **net8.0** target for AOT analyzers).
 One library supports both the **Host** and the **Client** role, with four separate message types: **Event** (broadcast), **Request** (await a response with a timeout), **Command** (one-way) and **Stream** (file transfer).
 It is designed to feel like Android Intents and Binder, and the library user controls the security.
+
+### Changes since rev 4
+- **All v1 phases are implemented** (§13 has the status). The exact bytes are specified in [PROTOCOL.md](PROTOCOL.md), the threat model and review in [SECURITY.md](SECURITY.md), and measurements in [BENCHMARKS.md](BENCHMARKS.md).
+- **New limit `MaxBufferedInboundBytes`** (64 MB per session) found by the security review, next to the existing count limits.
+- **Fuzzing runs inside the unit tests** (`FuzzTests`) instead of a separate SharpFuzz project, and benchmarks live in `benchmarks/WinIPC.Benchmarks`.
 
 ### Changes since rev 3
 - **v1 scope trimmed** (§0). The action registry, activation, secure handle passing, broker mode, the source generator and AES-GCM encryption move to v2.
@@ -459,6 +464,8 @@ A serializer that throws on receive becomes `IpcErrorCodes.InvalidPayload`, as w
 
 ## 10. Frame format (v1)
 
+> The complete, normative description of every frame and payload, including events, streams and the key schedule, is in [PROTOCOL.md](PROTOCOL.md). This section is the original overview.
+
 The pipe runs in byte mode. Every frame is a fixed 32-byte header, then the action name, then the payload, then the MAC. All integers are little-endian.
 
 | Offset | Field | Bytes | Notes |
@@ -564,6 +571,18 @@ Planned for later phases (shape may change):
 | 5 | **Stream** type: stream connection, 2 MB chunks, buffer pool, flow control, resume, file transfer API | 10 GB transfer; resume after a killed connection; path traversal tests |
 | 6 | System.Text.Json and Protobuf serializer adapters, MEL adapter | Zero trim and AOT warnings |
 | 7 | Hardening: fuzzing, benchmarks, wire protocol spec, security review, docs | 1.0 |
+
+### v1 status (Phase 7)
+
+Every phase above is implemented and merged. How the exit criteria came out:
+
+| Phase | Result |
+|---|---|
+| 0–3b | Met. CI is green on Windows (net8.0 and net48, real named pipes) and Linux, and the samples are published with Native AOT and warnings treated as errors |
+| 4 | 100 clients × 10k events delivered with no leaks (`EventLoadTests`). The sustained rate is below the 10k events/s target: fan-out to 100 subscribers on a 4-CPU machine with HMAC reaches about 5k events/s (0.5 M deliveries/s) over named pipes and in memory, and 9.2k events/s without HMAC. Per-subscriber HMAC is the main cost, because each session has its own key. See BENCHMARKS.md |
+| 5 | A 10 GB transfer verified end to end at about 350 MB/s with a flat ~70 MB working set (`WinIPC.Benchmarks transfer --size 10GB`); resume and path traversal tests pass |
+| 6 | Zero trim and AOT warnings with the JSON adapter in the AOT sample |
+| 7 | Fuzzing in CI, benchmarks, protocol spec, threat model and review (5 findings fixed, see SECURITY.md §4) |
 
 ### v2 (after 1.0)
 Action registry and implicit routing, activation, secure handle passing, broker mode, `PinnedHostKey` handshake, AES-GCM encryption, client process hardening, source generator, MessagePack adapter, metrics and tracing hooks, batch file transfer.
