@@ -23,11 +23,14 @@ function Get-DllHashes([string] $folder) {
             $target = Join-Path $work $package.BaseName
             # Expand-Archive only takes .zip names; a .nupkg is a zip file.
             [System.IO.Compression.ZipFile]::ExtractToDirectory($package.FullName, $target)
-            $lib = Join-Path $target 'lib'
-            if (-not (Test-Path -LiteralPath $lib)) { continue }
-            foreach ($dll in Get-ChildItem -Path $lib -Filter '*.dll' -File -Recurse | Sort-Object FullName) {
-                $name = $package.BaseName + '/' + $dll.FullName.Substring($target.Length + 1).Replace('\', '/')
-                $result[$name] = (Get-FileHash -LiteralPath $dll.FullName -Algorithm SHA256).Hash
+            # lib/ holds the libraries; analyzers/ holds the source generator (WinIPC.Generators).
+            foreach ($folderName in 'lib', 'analyzers') {
+                $dlls = Join-Path $target $folderName
+                if (-not (Test-Path -LiteralPath $dlls)) { continue }
+                foreach ($dll in Get-ChildItem -Path $dlls -Filter '*.dll' -File -Recurse | Sort-Object FullName) {
+                    $name = $package.BaseName + '/' + $dll.FullName.Substring($target.Length + 1).Replace('\', '/')
+                    $result[$name] = (Get-FileHash -LiteralPath $dll.FullName -Algorithm SHA256).Hash
+                }
             }
         }
         return $result

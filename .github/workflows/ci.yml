@@ -43,6 +43,7 @@ jobs:
           if (-not ($output -match '\[client\] Success: echo from host')) { throw "The request did not round-trip." }
           if (-not ($output -match 'command acknowledged: Success')) { throw "The command was not acknowledged." }
           if (-not ($output -match '\[client\] sum: 10')) { throw "The JSON request did not round-trip." }
+          if (-not ($output -match 'typed contract: hello, Ada, total 11')) { throw "The generated contract client did not round-trip." }
 
       - name: Benchmarks over named pipes (indicative; shared CI runner)
         run: dotnet run --project benchmarks/WinIPC.Benchmarks -c Release --no-build -- all --pipes --size 1GB
@@ -130,3 +131,4 @@ jobs:
           echo "$output" | grep -q '\[client\] Success: echo from host'
           echo "$output" | grep -q 'command acknowledged: Success'
           echo "$output" | grep -q '\[client\] sum: 10'
+          echo "$output" | grep -q 'typed contract: hello, Ada, total 11'

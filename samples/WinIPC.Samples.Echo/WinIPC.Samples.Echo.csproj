@@ -11,5 +11,7 @@
     <ProjectReference Include="..\..\src\WinIPC.Core\WinIPC.Core.csproj" />
     <ProjectReference Include="..\..\src\WinIPC.Windows\WinIPC.Windows.csproj" />
     <ProjectReference Include="..\..\src\WinIPC.Serialization.SystemTextJson\WinIPC.Serialization.SystemTextJson.csproj" />
+    <!-- The source generator: with the NuGet package, a PackageReference to WinIPC.Generators does the same. -->
+    <ProjectReference Include="..\..\src\WinIPC.Generators\WinIPC.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
   </ItemGroup>
 </Project>

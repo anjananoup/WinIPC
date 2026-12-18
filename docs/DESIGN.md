@@ -76,7 +76,7 @@ src/
   WinIPC.Windows             P/Invoke: pipes, tokens, package identity, WinVerifyTrust, process info
   WinIPC.Serialization.Protobuf / .SystemTextJson   (source-gen adapters; MessagePack in v2)
   WinIPC.Extensions.Logging  Microsoft.Extensions.Logging adapter
-  WinIPC.Generators          (v2) typed handler and client source generator
+  WinIPC.Generators          typed client and handler registration source generator (§9.5)
 tests/
   WinIPC.Tests               unit tests (in-memory transport)
   WinIPC.IntegrationTests    real pipes, Windows only
@@ -480,6 +480,33 @@ Profiling 100 subscribers showed most of the cost was per delivery, not per even
 
 On a 4-core Linux VM over Unix domain sockets (in-process, so publisher, host and 100 clients share the CPUs), 100-subscriber fan-out went from about 2,500–3,100 to 4,000–6,400 events per second. BENCHMARKS.md has the Windows named-pipe numbers from CI.
 
+### 9.5 Typed contracts (source generator, after rc.2)
+`WinIPC.Generators` is a Roslyn incremental source generator, shipped as its own package (an analyzer, no runtime DLL). It turns an interface marked `[IpcContract]` into code that uses only the existing public API, so it adds no reflection and no new wire format:
+
+```csharp
+[IpcContract]                                    // action names: "Orders.Get", "Orders.Cancel", "Orders.Changed"
+public interface IOrders
+{
+    Task<Order> GetAsync(int id, CancellationToken cancellationToken = default);   // request; failures throw
+    Task<IpcResult<Order>> TryGetAsync(int id);                                    // request; failures returned
+    Task CancelAsync(int id);                                                       // request, IpcVoid response
+    [IpcCommand(RequireAck = true)] Task ChangedAsync(Order order);                // one-way command
+}
+
+IIpcSerializerResolver serializers = IpcJson.Resolver(AppJson.Default);  // string and byte[] built in
+OrdersIpc.Register(host, new OrdersService(), serializers);              // host side
+IOrders orders = new OrdersClient(client, serializers);                  // client side
+Order order = await orders.GetAsync(42);
+```
+
+- **What is generated.** For `I<Name>`: `<Name>Client`, a sealed partial class implementing the interface, and `<Name>Ipc`, a static class with the action names as constants (`<Name>Ipc.Actions`) and `Register`/`Unregister`. `Register` exists only when the project references WinIPC.Core, so a contracts assembly that references just WinIPC.Abstractions can be shared by both sides. Either side may implement a contract: `Register(IpcClient, ...)` and `new <Name>Client(IIpcSession, ...)` let a host call its clients.
+- **Method shapes.** At most one message parameter and an optional trailing `CancellationToken`. `Task<T>` and `Task` throw `IpcRequestFailedException` on failure; `Task<IpcResult<T>>` and `Task<IpcResult>` return it. `[IpcCommand]` makes a method a command (`Task` or `Task<IpcResult>`). No message parameter sends `IpcVoid`. Anything else (other return types, more parameters, `ref`/`out`, generic methods, properties, events, base interfaces with members, generic or private contracts, duplicate or over-long action names) is a compile error, `WINIPC001`–`WINIPC008`, so a contract never fails at run time for its shape.
+- **Action names.** `<Prefix>.<Method>`, with a trailing `Async` dropped; `Prefix` defaults to the interface name without its leading `I`. `[IpcAction("...")]` sets one name. Action names are the wire contract: renaming a method changes the action unless `[IpcAction]` pins it.
+- **Serializers.** `IIpcSerializerResolver` gives one serializer per type. Generated code asks for every type once, when the client is created or `Register` runs, so a missing serializer throws `InvalidOperationException` then, not on the first call. `IpcSerializerResolver` holds the built-in serializers plus any you `Add`, and can fall back to another resolver, such as `IpcJson.Resolver(context)`, which serves the types of a source-generated `JsonSerializerContext`.
+- **Errors on the implementing side.** Exceptions behave as in hand-registered handlers. A failed `IpcResult` returned by the implementation goes back as `IpcStatus.Error` with its code and message; other statuses become `HandlerFailed`, named in the message.
+- **Security.** Nothing changes: contract actions are ordinary actions, checked by the peer rules and per-action permissions (`RequirePermission(<Name>Ipc.Actions.Get, ...)`). The implementation doesn't receive `IpcRequestContext`, so it can't see who called. An action whose handler must know the caller (to scope data to that caller, for example) should be registered by hand. `Register` replaces handlers already registered for the contract's actions; call it before `StartAsync`, then register any hand-written overrides after it.
+- **Cost.** A generated call is the hand-written call: the same `SendAsync` with cached serializers, plus one `async` state machine for methods that unwrap the result.
+
 ---
 
 ## 10. Frame format (v1)
@@ -607,4 +634,4 @@ Every phase above is implemented and merged. How the exit criteria came out:
 | 7 | Fuzzing in CI, benchmarks, protocol spec, threat model and review (5 findings fixed, see SECURITY.md §5) |
 
 ### v2 (after 1.0)
-Action registry and implicit routing, activation, secure handle passing, broker mode, `PinnedHostKey` handshake, AES-GCM encryption, client process hardening, source generator, MessagePack adapter, metrics and tracing hooks, batch file transfer.
+Action registry and implicit routing, activation, secure handle passing, broker mode, `PinnedHostKey` handshake, AES-GCM encryption, client process hardening, MessagePack adapter, metrics and tracing hooks, batch file transfer.

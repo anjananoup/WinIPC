@@ -37,6 +37,7 @@ Release candidate for 1.0. **All v1 phases (0–7) are done**:
 | `WinIPC.Serialization.SystemTextJson` | `IpcJson.Serializer(...)` from source-generated `JsonTypeInfo<T>` |
 | `WinIPC.Serialization.Protobuf` | `IpcProtobuf.Serializer(...)` from a generated `MessageParser<T>` |
 | `WinIPC.Extensions.Logging` | `UseMicrosoftLogging(loggerFactory)` |
+| `WinIPC.Generators` | Source generator: typed clients and handler registration from `[IpcContract]` interfaces |
 
 ## Quick start
 
@@ -79,6 +80,26 @@ IIpcSerializer<OrderMsg> orderMsgs = IpcProtobuf.Serializer(OrderMsg.Parser);
 // WinIPC.Extensions.Logging: library logs go to your ILoggerFactory
 var host = new IpcHostBuilder("my-app").UseMicrosoftLogging(loggerFactory).Build();
 ```
+
+### Typed contracts
+
+With the `WinIPC.Generators` package, an interface becomes a typed client and a one-line registration. The generated code calls the same API as above, so it works with Native AOT:
+
+```csharp
+[IpcContract]
+public interface IGreeter
+{
+    Task<string> GreetAsync(string name, CancellationToken cancellationToken = default);   // action "Greeter.Greet"
+    [IpcCommand] Task LogAsync(string line);                                                // one-way command
+}
+
+IIpcSerializerResolver serializers = IpcJson.Resolver(AppJson.Default);   // or new IpcSerializerResolver()
+GreeterIpc.Register(host, new Greeter(), serializers);                    // host
+IGreeter greeter = new GreeterClient(client, serializers);                // client
+string text = await greeter.GreetAsync("Ada");                            // throws IpcRequestFailedException on failure
+```
+
+Return `Task<IpcResult<T>>` instead to get failures as values. The implementation doesn't see the caller; register an action by hand when the handler needs `ctx.Sender`. See docs/DESIGN.md §9.5.
 
 ## Build and test
 
