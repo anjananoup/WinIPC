@@ -1,4 +1,5 @@
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace WinIPC.Generators;
@@ -25,7 +26,11 @@ public sealed class ContractGenerator : IIncrementalGenerator
         IncrementalValueProvider<bool> hasCore = context.CompilationProvider
             .Select(static (compilation, _) => compilation.GetTypeByMetadataName("WinIPC.IpcRequestHandlers") is not null);
 
-        context.RegisterSourceOutput(contracts.Combine(hasCore), static (output, pair) =>
+        // netstandard2.0 and .NET Framework projects default to C# 7.3, which has no nullable annotations.
+        IncrementalValueProvider<bool> nullable = context.ParseOptionsProvider
+            .Select(static (options, _) => options is CSharpParseOptions { LanguageVersion: >= LanguageVersion.CSharp8 });
+
+        context.RegisterSourceOutput(contracts.Combine(hasCore.Combine(nullable)), static (output, pair) =>
         {
             ContractModel contract = pair.Left;
             foreach (DiagnosticInfo diagnostic in contract.Diagnostics)
@@ -37,7 +42,7 @@ public sealed class ContractGenerator : IIncrementalGenerator
             {
                 // Named after the interface's full name, so two nested contracts with the same name don't collide here.
                 string hint = contract.InterfaceType.Replace("global::", string.Empty) + ".WinIPC.g.cs";
-                output.AddSource(hint, ContractEmitter.Emit(contract, pair.Right));
+                output.AddSource(hint, ContractEmitter.Emit(contract, pair.Right.Left, pair.Right.Right));
             }
         });
     }

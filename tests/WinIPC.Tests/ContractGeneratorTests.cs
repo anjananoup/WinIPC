@@ -52,6 +52,20 @@ namespace WinIPC.Tests
         }
 
         [Fact]
+        public void A_contract_compiles_in_CSharp_7_3()
+        {
+            // The default for netstandard2.0 and .NET Framework projects: no #nullable, no null-forgiving operator.
+            (ImmutableArray<Diagnostic> generator, ImmutableArray<Diagnostic> compile, _, string source) = RunWithSource(
+                Usings + "namespace Old { public class Item { } [IpcContract] public interface IOld { Task<Item> GetAsync(string id, CancellationToken token = default); [IpcCommand] Task PokeAsync(); } }",
+                includeCore: true,
+                new CSharpParseOptions(LanguageVersion.CSharp7_3, DocumentationMode.Diagnose));
+
+            Assert.Empty(generator);
+            Assert.Empty(compile.Where(d => d.Severity >= DiagnosticSeverity.Warning));
+            Assert.DoesNotContain("#nullable", source, StringComparison.Ordinal);
+        }
+
+        [Fact]
         public void Without_WinIPC_Core_only_the_client_and_action_names_are_generated()
         {
             (ImmutableArray<Diagnostic> generator, ImmutableArray<Diagnostic> compile, string[] _, string source) = RunWithSource(
@@ -159,10 +173,10 @@ namespace WinIPC.Tests
             return (generator, compile, files);
         }
 
-        private static (ImmutableArray<Diagnostic> Generator, ImmutableArray<Diagnostic> Compile, string[] Files, string Source) RunWithSource(string source, bool includeCore)
+        private static (ImmutableArray<Diagnostic> Generator, ImmutableArray<Diagnostic> Compile, string[] Files, string Source) RunWithSource(string source, bool includeCore, CSharpParseOptions? options = null)
         {
-            CSharpCompilation compilation = Compile(source, includeCore);
-            GeneratorDriver driver = CSharpGeneratorDriver.Create(new ContractGenerator());
+            CSharpCompilation compilation = Compile(source, includeCore, options);
+            GeneratorDriver driver = CSharpGeneratorDriver.Create(new[] { new ContractGenerator().AsSourceGenerator() }, parseOptions: options ?? Options);
             driver = driver.RunGeneratorsAndUpdateCompilation(compilation, out Compilation output, out ImmutableArray<Diagnostic> generatorDiagnostics);
             GeneratorDriverRunResult run = driver.GetRunResult();
             string[] files = run.GeneratedTrees.Select(t => Path.GetFileName(t.FilePath)).ToArray();
@@ -170,7 +184,7 @@ namespace WinIPC.Tests
             return (generatorDiagnostics, output.GetDiagnostics(), files, generated);
         }
 
-        private static CSharpCompilation Compile(string source, bool includeCore)
+        private static CSharpCompilation Compile(string source, bool includeCore, CSharpParseOptions? options = null)
         {
             // The framework only: the test's own dependencies (WinIPC.Core among them) are also trusted platform assemblies.
             string framework = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
@@ -187,9 +201,9 @@ namespace WinIPC.Tests
 
             return CSharpCompilation.Create(
                 "Contracts",
-                new[] { CSharpSyntaxTree.ParseText(source, Options, path: "Contract.cs") },
+                new[] { CSharpSyntaxTree.ParseText(source, options ?? Options, path: "Contract.cs") },
                 references,
-                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable)
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: options is null ? NullableContextOptions.Enable : NullableContextOptions.Disable)
                     .WithSpecificDiagnosticOptions(new[] { new KeyValuePair<string, ReportDiagnostic>("CS1591", ReportDiagnostic.Suppress) })); // the test sources have no docs
         }
     }
