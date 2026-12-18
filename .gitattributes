@@ -1,0 +1,5 @@
+# LF everywhere, whatever core.autocrlf says, so every checkout compiles to the same bytes (docs/VERIFYING.md).
+* text=auto eol=lf
+*.sln -text
+*.png binary
+*.snk binary

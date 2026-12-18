@@ -1,6 +1,6 @@
 # WinIPC security: threat model and review
 
-This document says what WinIPC protects against and what it doesn't, and how to choose each security setting (§4). It also records the Phase 7 security review, with what it found and fixed. For the mechanisms themselves, see DESIGN.md §4–5. For the bytes on the wire, see PROTOCOL.md.
+This document says what WinIPC protects against and what it doesn't, and how to choose each security setting (§4). It also records the Phase 7 security review, with what it found and fixed. For the mechanisms themselves, see DESIGN.md §4–5. For the bytes on the wire, see PROTOCOL.md. To check that a package was built from this repository, see VERIFYING.md.
 
 ## 1. Assets and boundaries
 

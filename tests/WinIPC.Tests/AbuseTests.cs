@@ -98,7 +98,9 @@ public class AbuseTests
         (FrameMac? mac, long seq) = await RawHandshake.RunAsync(raw.Stream, "abuser");
 
         transport.StallWrites = true; // from now on the host can't write anything; replies pile up
-        for (int i = 0; i < 2000 && !disconnected.Task.IsCompleted; i++)
+        // The writer may take up to 64 KB of queued Pongs (about 1,300) into one coalesced write before it stalls, so
+        // send well over that plus the 1024-frame control limit; the loop stops as soon as the host gives up.
+        for (int i = 0; i < 20_000 && !disconnected.Task.IsCompleted; i++)
         {
             await WriteAsync(raw.Stream, FrameCodec.Encode(FrameKind.Ping, FrameFlags.None, ++seq, 0, 0, null, ReadOnlySpan<byte>.Empty, mac));
         }

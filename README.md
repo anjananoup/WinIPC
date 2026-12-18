@@ -11,7 +11,8 @@ A secure, Native-AOT-friendly inter-process communication library for Windows, t
 Documentation:
 
 - [docs/DESIGN.md](docs/DESIGN.md): design, API overview and roadmap
-- [docs/SECURITY.md](docs/SECURITY.md): threat model, known limits and the security review
+- [docs/SECURITY.md](docs/SECURITY.md): threat model, known limits, choosing security settings and the security review
+- [docs/VERIFYING.md](docs/VERIFYING.md): how to check that a package was built from this repository
 - [docs/PROTOCOL.md](docs/PROTOCOL.md): the wire protocol, byte by byte
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md): measured latency, throughput and file transfer speed
 - [docs/COMPARISON.md](docs/COMPARISON.md): comparison with H.Pipes, StreamJsonRpc, GrpcDotNetNamedPipes, ServiceWire and others
@@ -93,4 +94,4 @@ CI also publishes the sample with Native AOT, with trim and AOT warnings treated
 
 ## License
 
-WinIPC is open source under the [MIT License](LICENSE). Contributions are welcome: open an issue or a pull request. Please report security problems privately, as described in [docs/SECURITY.md](docs/SECURITY.md#6-reporting-a-vulnerability).
+WinIPC is open source under the [MIT License](LICENSE). Contributions are welcome: open an issue or a pull request. Please report security problems privately, as described in [docs/SECURITY.md](docs/SECURITY.md#7-reporting-a-vulnerability).
