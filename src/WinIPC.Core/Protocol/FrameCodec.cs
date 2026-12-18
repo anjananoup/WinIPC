@@ -29,6 +29,9 @@ internal static class FrameCodec
     public const byte ProtocolVersion = 1;
     public const int MaxActionLength = 256;
 
+    /// <summary>Largest single read of a payload; the tag is computed slice by slice.</summary>
+    internal const int ReadSliceSize = 128 * 1024;
+
     private const byte MagicW = (byte)'W';
     private const byte MagicI = (byte)'I';
 
@@ -62,8 +65,60 @@ internal static class FrameCodec
         int actionLength = action?.Length ?? 0;
         int frameLength = HeaderSize + actionLength + payload.Length;
         byte[] buffer = new byte[frameLength + (mac is null ? 0 : FrameMac.TagSize)];
-        Span<byte> span = buffer;
+        WriteHeader(buffer, 0, kind, flags, sequence, correlationId, timeoutMs, actionLength, payload.Length);
+        if (actionLength > 0)
+        {
+            action.AsSpan().CopyTo(buffer.AsSpan(HeaderSize));
+        }
 
+        payload.CopyTo(buffer.AsSpan(HeaderSize + actionLength));
+        mac?.Sign(buffer, frameLength);
+        return buffer;
+    }
+
+    /// <summary>
+    /// Writes a complete frame whose payload is <paramref name="prefix"/> followed by <paramref name="payload"/> into
+    /// <paramref name="buffer"/> at <paramref name="offset"/>, signed when <paramref name="mac"/> is set. The caller checked
+    /// that it fits (<see cref="EncodedLength"/>). Returns the number of bytes written.
+    /// </summary>
+    public static int EncodeInto(byte[] buffer, int offset, FrameKind kind, FrameFlags flags, long sequence, long correlationId, uint timeoutMs, byte[]? action, byte[]? prefix, byte[] payload, FrameMac? mac)
+    {
+        int actionLength = action?.Length ?? 0;
+        int prefixLength = prefix?.Length ?? 0;
+        int payloadLength = prefixLength + payload.Length;
+        WriteHeader(buffer, offset, kind, flags, sequence, correlationId, timeoutMs, actionLength, payloadLength);
+        int position = offset + HeaderSize;
+        if (actionLength > 0)
+        {
+            Buffer.BlockCopy(action!, 0, buffer, position, actionLength);
+            position += actionLength;
+        }
+
+        if (prefixLength > 0)
+        {
+            Buffer.BlockCopy(prefix!, 0, buffer, position, prefixLength);
+            position += prefixLength;
+        }
+
+        Buffer.BlockCopy(payload, 0, buffer, position, payload.Length);
+        position += payload.Length;
+        if (mac is not null)
+        {
+            mac.Sign(buffer, offset, position - offset);
+            position += FrameMac.TagSize;
+        }
+
+        return position - offset;
+    }
+
+    /// <summary>The bytes a frame takes on the wire.</summary>
+    public static int EncodedLength(int actionLength, int payloadLength, bool signed)
+        => HeaderSize + actionLength + payloadLength + (signed ? FrameMac.TagSize : 0);
+
+    /// <summary>Writes the 32-byte header at <paramref name="offset"/>.</summary>
+    public static void WriteHeader(byte[] buffer, int offset, FrameKind kind, FrameFlags flags, long sequence, long correlationId, uint timeoutMs, int actionLength, int payloadLength)
+    {
+        Span<byte> span = buffer.AsSpan(offset, HeaderSize);
         span[0] = MagicW;
         span[1] = MagicI;
         span[2] = ProtocolVersion;
@@ -73,16 +128,7 @@ internal static class FrameCodec
         BinaryPrimitives.WriteInt64LittleEndian(span.Slice(8), sequence);
         BinaryPrimitives.WriteInt64LittleEndian(span.Slice(16), correlationId);
         BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(24), timeoutMs);
-        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(28), payload.Length);
-
-        if (actionLength > 0)
-        {
-            action.AsSpan().CopyTo(span.Slice(HeaderSize));
-        }
-
-        payload.CopyTo(span.Slice(HeaderSize + actionLength));
-        mac?.Sign(buffer, frameLength);
-        return buffer;
+        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(28), payloadLength);
     }
 
     /// <summary>
@@ -92,17 +138,7 @@ internal static class FrameCodec
     /// </summary>
     public static int EncodeInPlace(byte[] buffer, FrameKind kind, long sequence, long correlationId, int payloadLength, FrameMac? mac)
     {
-        Span<byte> span = buffer;
-        span[0] = MagicW;
-        span[1] = MagicI;
-        span[2] = ProtocolVersion;
-        span[3] = (byte)kind;
-        BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(4), 0);
-        BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(6), 0);
-        BinaryPrimitives.WriteInt64LittleEndian(span.Slice(8), sequence);
-        BinaryPrimitives.WriteInt64LittleEndian(span.Slice(16), correlationId);
-        BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(24), 0);
-        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(28), payloadLength);
+        WriteHeader(buffer, 0, kind, FrameFlags.None, sequence, correlationId, 0, 0, payloadLength);
         int frameLength = HeaderSize + payloadLength;
         mac?.Sign(buffer, frameLength);
         return frameLength + (mac is null ? 0 : FrameMac.TagSize);
@@ -112,7 +148,29 @@ internal static class FrameCodec
     /// Like <see cref="ReadAsync"/>, but the payload of a frame accepted by <paramref name="pooled"/> is read into a buffer
     /// from <paramref name="rent"/> (it may be longer than the payload; see <see cref="Frame.PayloadLength"/>).
     /// </summary>
-    public static async Task<Frame?> ReadPooledAsync(Stream stream, byte[] headerBuffer, int maxPayloadLength, Func<FrameKind, bool> pooled, Func<int, byte[]> rent, FrameMac? mac, CancellationToken cancellationToken)
+    public static Task<Frame?> ReadPooledAsync(Stream stream, byte[] headerBuffer, int maxPayloadLength, Func<FrameKind, int, bool> pooled, Func<int, byte[]> rent, FrameMac? mac, CancellationToken cancellationToken)
+        => ReadCoreAsync(stream, headerBuffer, maxPayloadLength, pooled, rent, sharedPool: false, mac, cancellationToken);
+
+    /// <summary>
+    /// Like <see cref="ReadAsync"/>, but the payload of a frame accepted by <paramref name="pooled"/> is rented from
+    /// <see cref="System.Buffers.ArrayPool{T}.Shared"/>; the receiver gives it back with <see cref="Frame.Release"/>.
+    /// </summary>
+    public static Task<Frame?> ReadSharedPooledAsync(Stream stream, byte[] headerBuffer, int maxPayloadLength, Func<FrameKind, int, bool> pooled, FrameMac? mac, CancellationToken cancellationToken)
+        => ReadCoreAsync(stream, headerBuffer, maxPayloadLength, pooled, RentShared, sharedPool: true, mac, cancellationToken);
+
+    /// <summary>
+    /// Reads one frame. Returns null if the stream ends cleanly before a new frame starts.
+    /// Checks every header field, and the payload size against <paramref name="maxPayloadLength"/> before allocating.
+    /// </summary>
+    /// <exception cref="IpcProtocolViolationException">The frame is malformed or too large.</exception>
+    /// <exception cref="EndOfStreamException">The stream ended in the middle of a frame.</exception>
+    /// <exception cref="IpcFrameAuthenticationException">The frame's HMAC tag is wrong.</exception>
+    public static Task<Frame?> ReadAsync(Stream stream, byte[] headerBuffer, int maxPayloadLength, CancellationToken cancellationToken, FrameMac? mac = null)
+        => ReadCoreAsync(stream, headerBuffer, maxPayloadLength, null, null, sharedPool: false, mac, cancellationToken);
+
+    private static byte[] RentShared(int length) => System.Buffers.ArrayPool<byte>.Shared.Rent(length);
+
+    private static async Task<Frame?> ReadCoreAsync(Stream stream, byte[] headerBuffer, int maxPayloadLength, Func<FrameKind, int, bool>? pooled, Func<int, byte[]>? rent, bool sharedPool, FrameMac? mac, CancellationToken cancellationToken)
     {
         int first = await ReadAtLeastAsync(stream, headerBuffer, 0, HeaderSize, cancellationToken).ConfigureAwait(false);
         if (first == 0)
@@ -132,21 +190,47 @@ internal static class FrameCodec
             await ReadExactlyAsync(stream, actionBytes, actionBytes.Length, cancellationToken).ConfigureAwait(false);
         }
 
-        bool fromPool = header.PayloadLength > 0 && pooled(header.Kind);
-        byte[] payload = header.PayloadLength == 0 ? Array.Empty<byte>() : fromPool ? rent(header.PayloadLength) : new byte[header.PayloadLength];
-        if (header.PayloadLength > 0)
-        {
-            await ReadExactlyAsync(stream, payload, header.PayloadLength, cancellationToken).ConfigureAwait(false);
-        }
+        // An incremental MAC hashes the frame as it arrives; otherwise the whole frame is checked after the last byte.
+        FrameMac? incremental = mac is { Incremental: true } ? mac : null;
+        incremental?.AppendReceive(headerBuffer, 0, HeaderSize);
+        incremental?.AppendReceive(actionBytes, 0, actionBytes.Length);
 
-        if (mac is not null)
+        int length = header.PayloadLength;
+        bool fromPool = length > 0 && pooled is not null && pooled(header.Kind, length);
+        byte[] payload = length == 0 ? Array.Empty<byte>() : fromPool ? rent!(length) : new byte[length];
+        try
         {
-            byte[] tag = new byte[FrameMac.TagSize];
-            await ReadExactlyAsync(stream, tag, tag.Length, cancellationToken).ConfigureAwait(false);
-            if (!mac.Verify(headerBuffer, actionBytes, payload, header.PayloadLength, tag))
+            // Read the payload in slices and hash each slice as it arrives, so checking the tag overlaps with the
+            // sender still writing the rest of the frame instead of starting after the last byte.
+            int received = 0;
+            while (received < length)
             {
-                throw new IpcFrameAuthenticationException();
+                int read = await stream.ReadAsync(payload, received, Math.Min(length - received, ReadSliceSize), cancellationToken).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    throw new EndOfStreamException("The connection closed in the middle of a frame.");
+                }
+
+                incremental?.AppendReceive(payload, received, read);
+                received += read;
             }
+
+            // Check the tag before anything in the frame is interpreted.
+            if (mac is not null)
+            {
+                byte[] tag = new byte[FrameMac.TagSize];
+                await ReadExactlyAsync(stream, tag, tag.Length, cancellationToken).ConfigureAwait(false);
+                bool valid = incremental is not null ? incremental.FinishReceive(tag) : mac.Verify(headerBuffer, actionBytes, payload, length, tag);
+                if (!valid)
+                {
+                    throw new IpcFrameAuthenticationException();
+                }
+            }
+        }
+        catch when (fromPool && sharedPool)
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(payload);
+            throw;
         }
 
         string action = string.Empty;
@@ -158,72 +242,16 @@ internal static class FrameCodec
             }
             catch (ArgumentException)
             {
+                if (fromPool && sharedPool)
+                {
+                    System.Buffers.ArrayPool<byte>.Shared.Return(payload);
+                }
+
                 throw new IpcProtocolViolationException("The action name is not valid UTF-8.");
             }
         }
 
-        return new Frame(header.Kind, header.Flags, header.Sequence, header.CorrelationId, header.TimeoutMs, action, payload, header.PayloadLength, fromPool);
-    }
-
-    /// <summary>
-    /// Reads one frame. Returns null if the stream ends cleanly before a new frame starts.
-    /// Checks every header field, and the payload size against <paramref name="maxPayloadLength"/> before allocating.
-    /// </summary>
-    /// <exception cref="IpcProtocolViolationException">The frame is malformed or too large.</exception>
-    /// <exception cref="EndOfStreamException">The stream ended in the middle of a frame.</exception>
-    /// <exception cref="IpcFrameAuthenticationException">The frame's HMAC tag is wrong.</exception>
-    public static async Task<Frame?> ReadAsync(Stream stream, byte[] headerBuffer, int maxPayloadLength, CancellationToken cancellationToken, FrameMac? mac = null)
-    {
-        int first = await ReadAtLeastAsync(stream, headerBuffer, 0, HeaderSize, cancellationToken).ConfigureAwait(false);
-        if (first == 0)
-        {
-            return null;
-        }
-
-        if (first < HeaderSize)
-        {
-            throw new EndOfStreamException("The connection closed in the middle of a frame header.");
-        }
-
-        Header header = ParseHeader(headerBuffer, maxPayloadLength);
-
-        byte[] actionBytes = header.ActionLength == 0 ? Array.Empty<byte>() : new byte[header.ActionLength];
-        if (actionBytes.Length > 0)
-        {
-            await ReadExactlyAsync(stream, actionBytes, cancellationToken).ConfigureAwait(false);
-        }
-
-        byte[] payload = header.PayloadLength == 0 ? Array.Empty<byte>() : new byte[header.PayloadLength];
-        if (payload.Length > 0)
-        {
-            await ReadExactlyAsync(stream, payload, cancellationToken).ConfigureAwait(false);
-        }
-
-        // Check the tag before anything in the frame is interpreted.
-        if (mac is not null)
-        {
-            byte[] tag = new byte[FrameMac.TagSize];
-            await ReadExactlyAsync(stream, tag, cancellationToken).ConfigureAwait(false);
-            if (!mac.Verify(headerBuffer, actionBytes, payload, tag))
-            {
-                throw new IpcFrameAuthenticationException();
-            }
-        }
-
-        string action = string.Empty;
-        if (actionBytes.Length > 0)
-        {
-            try
-            {
-                action = StrictUtf8.GetString(actionBytes);
-            }
-            catch (ArgumentException)
-            {
-                throw new IpcProtocolViolationException("The action name is not valid UTF-8.");
-            }
-        }
-
-        return new Frame(header.Kind, header.Flags, header.Sequence, header.CorrelationId, header.TimeoutMs, action, payload);
+        return new Frame(header.Kind, header.Flags, header.Sequence, header.CorrelationId, header.TimeoutMs, action, payload, length, fromPool, fromPool && sharedPool);
     }
 
     internal static Header ParseHeader(ReadOnlySpan<byte> span, int maxPayloadLength)
@@ -269,9 +297,6 @@ internal static class FrameCodec
 
         return new Header(kind, flags, actionLength, sequence, correlationId, timeoutMs, payloadLength);
     }
-
-    private static Task ReadExactlyAsync(Stream stream, byte[] buffer, CancellationToken cancellationToken)
-        => ReadExactlyAsync(stream, buffer, buffer.Length, cancellationToken);
 
     private static async Task ReadExactlyAsync(Stream stream, byte[] buffer, int count, CancellationToken cancellationToken)
     {

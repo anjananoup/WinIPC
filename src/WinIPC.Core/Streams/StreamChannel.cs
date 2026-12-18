@@ -40,7 +40,7 @@ internal sealed class StreamChannel
         if (session.UsesIntegrity)
         {
             (byte[] clientToHost, byte[] hostToClient) = HandshakeCrypto.DirectionKeys(HandshakeCrypto.StreamKey(session.SessionKey!, ticket));
-            _mac = isHost ? new FrameMac(hostToClient, clientToHost) : new FrameMac(clientToHost, hostToClient);
+            _mac = isHost ? FrameMac.Create(session.Integrity, hostToClient, clientToHost) : FrameMac.Create(session.Integrity, clientToHost, hostToClient);
         }
     }
 
@@ -185,7 +185,7 @@ internal sealed class StreamChannel
                     _stream,
                     _header,
                     maxPayload,
-                    static kind => kind == FrameKind.StreamChunk,
+                    static (kind, _) => kind == FrameKind.StreamChunk,
                     RentChunk,
                     _mac,
                     _lifetime.Token).ConfigureAwait(false);

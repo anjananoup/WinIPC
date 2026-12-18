@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -58,7 +59,17 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     private long _sendSequence;
     private long _receiveSequence;
     private const int CoalesceBytes = 64 * 1024;
-    private readonly List<PendingWrite> _batch = new(); // used only by the write loop
+
+    // Request, response and command payloads at least this large are read into buffers rented from ArrayPool<byte>.Shared
+    // and given back once handled, so large messages don't allocate on the large object heap for every call.
+    private const int PooledPayloadThreshold = 16 * 1024;
+
+    private static readonly Func<FrameKind, int, bool> PoolInbound =
+        static (kind, length) => length >= PooledPayloadThreshold && kind is FrameKind.Request or FrameKind.Response or FrameKind.Command;
+
+    // Payload slice for writing a large frame with a MAC; hashing the next slice overlaps writing this one.
+    private const int WriteSliceSize = 128 * 1024;
+    private readonly List<OutgoingFrame> _batch = new(); // used only by the write loop
     private long _bufferedInbound; // bytes of received request and command payloads still held; see MaxBufferedInboundBytes
     private long _lastReceivedMs;
     private long _lastSentMs;
@@ -134,6 +145,9 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
 
     internal bool UsesIntegrity => _mac is not null;
 
+    /// <summary>The per-frame MAC agreed in the handshake; stream connections use the same algorithm.</summary>
+    internal IpcMessageIntegrity Integrity => _mac?.Integrity ?? IpcMessageIntegrity.None;
+
     /// <summary>The largest message body the peer accepts.</summary>
     internal int PeerMaxMessageSize => _peerMaxMessageSize;
 
@@ -165,7 +179,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                 IpcHandshake handshake = _options.Security.Handshake;
                 IpcMessageIntegrity integrity = _options.Security.MessageIntegrity;
                 byte[] clientNonce = HandshakeCrypto.RandomBytes(Handshake.NonceSize);
-                byte[] hello = Handshake.EncodeHello(new HelloMessage(FrameCodec.ProtocolVersion, _options.MaxMessageSize, 0, handshake.Mode, integrity, clientNonce, _options.AppName));
+                byte[] hello = Handshake.EncodeHello(new HelloMessage(FrameCodec.ProtocolVersion, _options.MaxMessageSize, IntegrityNegotiation.ClientFeatures(integrity), handshake.Mode, IntegrityNegotiation.ClientOffer(integrity), clientNonce, _options.AppName));
                 await WriteDirectAsync(FrameKind.Hello, hello, token).ConfigureAwait(false);
 
                 Frame ackFrame = await ReadHandshakeFrameAsync(FrameKind.HelloAck, token).ConfigureAwait(false);
@@ -181,7 +195,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                     throw new IpcHandshakeException("The host rejected the connection: " + ack.Text);
                 }
 
-                if (ack.Mode != handshake.Mode || ack.Integrity != integrity)
+                if (ack.Mode != handshake.Mode || !IntegrityNegotiation.ClientAccepts(integrity, ack.Integrity))
                 {
                     throw new IpcSecurityMismatchException($"The host uses {ack.Mode}/{ack.Integrity}; this client uses {handshake.Mode}/{integrity}.");
                 }
@@ -220,7 +234,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                 }
 
                 byte[]? modeSecret = handshake.Mode == IpcHandshakeMode.Custom ? Authenticate(() => handshake.Authenticator!.GetSessionSecret(clientContext)) : handshake.Key;
-                EnableIntegrity(integrity, hostSecret, transcript, modeSecret, isHost: false);
+                EnableIntegrity(ack.Integrity, hostSecret, transcript, modeSecret, isHost: false);
                 _peerMaxMessageSize = ack.MaxMessageSize;
                 PeerAppName = ack.Text;
             },
@@ -252,7 +266,8 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                     reason = $"Unsupported protocol version {hello.Version}; the host supports version {FrameCodec.ProtocolVersion}.";
                 }
 
-                if (reason is null && (hello.Mode != handshake.Mode || hello.Integrity != integrity))
+                IpcMessageIntegrity? chosen = IntegrityNegotiation.HostChoose(integrity, hello.Integrity, hello.Features);
+                if (reason is null && (hello.Mode != handshake.Mode || chosen is null))
                 {
                     // Never fall back to the weaker side's settings. Saying what the host expects helps fix the setup.
                     status = Handshake.RejectedMismatch;
@@ -293,7 +308,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                 byte[] hostNonce = HandshakeCrypto.RandomBytes(Handshake.NonceSize);
                 if (reason is not null)
                 {
-                    await WriteDirectAsync(FrameKind.HelloAck, Handshake.EncodeHelloAck(new HelloAckMessage(status, _options.MaxMessageSize, 0, handshake.Mode, integrity, hostNonce, Array.Empty<byte>(), reason)), token).ConfigureAwait(false);
+                    await WriteDirectAsync(FrameKind.HelloAck, Handshake.EncodeHelloAck(new HelloAckMessage(status, _options.MaxMessageSize, IntegrityNegotiation.LocalFeatures, handshake.Mode, integrity, hostNonce, Array.Empty<byte>(), reason)), token).ConfigureAwait(false);
                     if (status == Handshake.RejectedMismatch)
                     {
                         throw new IpcSecurityMismatchException("Rejected the client: " + reason);
@@ -309,7 +324,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                     IpcHandshakeMode.Custom => Authenticate(() => handshake.Authenticator!.CreateHostProof(hostContext)) ?? Array.Empty<byte>(),
                     _ => Array.Empty<byte>(),
                 };
-                byte[] ack = Handshake.EncodeHelloAck(new HelloAckMessage(Handshake.Accepted, _options.MaxMessageSize, 0, handshake.Mode, integrity, hostNonce, hostProof, _options.AppName));
+                byte[] ack = Handshake.EncodeHelloAck(new HelloAckMessage(Handshake.Accepted, _options.MaxMessageSize, IntegrityNegotiation.LocalFeatures, handshake.Mode, chosen!.Value, hostNonce, hostProof, _options.AppName));
                 await WriteDirectAsync(FrameKind.HelloAck, ack, token).ConfigureAwait(false);
 
                 Frame proofFrame = await ReadHandshakeFrameAsync(FrameKind.HelloProof, token).ConfigureAwait(false);
@@ -340,7 +355,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                 await WriteDirectAsync(FrameKind.HelloDone, Handshake.EncodeDone(Handshake.Accepted, hostSecret, string.Empty), token).ConfigureAwait(false);
 
                 byte[]? modeSecret = handshake.Mode == IpcHandshakeMode.Custom ? Authenticate(() => handshake.Authenticator!.GetSessionSecret(clientContext)) : key;
-                EnableIntegrity(integrity, hostSecret, transcript, modeSecret, isHost: true);
+                EnableIntegrity(chosen!.Value, hostSecret, transcript, modeSecret, isHost: true);
                 _peerMaxMessageSize = hello.MaxMessageSize;
             },
             cancellationToken).ConfigureAwait(false);
@@ -360,18 +375,18 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         }
     }
 
-    /// <summary>Derives the per-direction keys. Frames after the handshake carry an HMAC tag from here on.</summary>
+    /// <summary>Derives the per-direction keys. Frames after the handshake carry a tag from here on, unless integrity is None.</summary>
     private void EnableIntegrity(IpcMessageIntegrity integrity, byte[] hostSecret, byte[] transcript, byte[]? modeSecret, bool isHost)
     {
         byte[] sessionKey = HandshakeCrypto.SessionKey(hostSecret, transcript, modeSecret);
         Volatile.Write(ref _sessionKey, sessionKey);
-        if (integrity != IpcMessageIntegrity.Hmac)
+        if (integrity == IpcMessageIntegrity.None)
         {
             return;
         }
 
         (byte[] clientToHost, byte[] hostToClient) = HandshakeCrypto.DirectionKeys(sessionKey);
-        _mac = isHost ? new FrameMac(hostToClient, clientToHost) : new FrameMac(clientToHost, hostToClient);
+        _mac = isHost ? FrameMac.Create(integrity, hostToClient, clientToHost) : FrameMac.Create(integrity, clientToHost, hostToClient);
     }
 
     private async Task RunHandshakeAsync(Func<CancellationToken, Task> body, CancellationToken cancellationToken)
@@ -623,7 +638,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
             int maxPayload = _options.MaxMessageSize + ResultOverhead;
             while (true)
             {
-                Frame? frame = await FrameCodec.ReadAsync(_stream, _headerBuffer, maxPayload, _lifetime.Token, _mac).ConfigureAwait(false);
+                Frame? frame = await FrameCodec.ReadSharedPooledAsync(_stream, _headerBuffer, maxPayload, PoolInbound, _mac, _lifetime.Token).ConfigureAwait(false);
                 if (frame is null)
                 {
                     break;
@@ -769,10 +784,15 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                 RequireCorrelationId(frame);
                 if (_pending.TryRemove(frame.CorrelationId, out TaskCompletionSource<Frame>? waiter))
                 {
-                    waiter.TrySetResult(frame);
+                    // The waiter now owns the frame and releases its payload; if it already gave up, release it here.
+                    if (!waiter.TrySetResult(frame))
+                    {
+                        frame.Release();
+                    }
                 }
                 else
                 {
+                    frame.Release();
                     _logger.Write(IpcLogLevel.Debug, IpcEventIds.RequestTimedOut, $"Ignored a late {frame.Kind} for id {frame.CorrelationId} from {Peer}.");
                 }
 
@@ -849,20 +869,46 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     /// <summary>
     /// Writes <paramref name="first"/> together with the frames already queued behind it, up to about
     /// <see cref="CoalesceBytes"/>, in one write. Each write can cost a kernel transition and a completion-port round trip,
-    /// so a burst of small frames goes out at once. Flushes only when nothing else is waiting.
+    /// so a burst of small frames goes out at once. Small frames are encoded into one pooled buffer; a large frame is
+    /// written straight from its payload (see <see cref="WriteLargeFrameAsync"/>). Flushes only when nothing else is waiting.
     /// </summary>
     private async Task WriteBatchAsync(OutgoingFrame first)
     {
         _batch.Clear();
+        byte[]? buffer = null;
+        int used = 0;
         int total = 0;
+        CancellationToken token = _lifetime.Token;
         try
         {
             OutgoingFrame? frame = first;
             while (true)
             {
-                byte[] bytes = FrameCodec.Encode(frame!.Kind, frame.Flags, ++_sendSequence, frame.CorrelationId, frame.TimeoutMs, frame.Action, frame.Payload, _mac);
-                _batch.Add(new PendingWrite(frame, bytes));
-                total += bytes.Length;
+                int size = FrameCodec.EncodedLength(frame!.Action?.Length ?? 0, frame.PayloadLength, _mac is not null);
+                _batch.Add(frame);
+                if (size > CoalesceBytes)
+                {
+                    if (used > 0)
+                    {
+                        await _stream.WriteAsync(buffer!, 0, used, token).ConfigureAwait(false);
+                        used = 0;
+                    }
+
+                    await WriteLargeFrameAsync(frame, token).ConfigureAwait(false);
+                }
+                else
+                {
+                    buffer ??= ArrayPool<byte>.Shared.Rent(CoalesceBytes);
+                    if (used + size > buffer.Length)
+                    {
+                        await _stream.WriteAsync(buffer, 0, used, token).ConfigureAwait(false);
+                        used = 0;
+                    }
+
+                    used += FrameCodec.EncodeInto(buffer, used, frame.Kind, frame.Flags, ++_sendSequence, frame.CorrelationId, frame.TimeoutMs, frame.Action, frame.Prefix, frame.Payload, _mac);
+                }
+
+                total += size;
 
                 // Each queued frame released the signal once, so taking a count claims the next frame.
                 if (total >= CoalesceBytes || !_writeSignal.Wait(0) || !TryTakeOutgoing(out frame))
@@ -871,47 +917,27 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                 }
             }
 
-            if (_batch.Count == 1)
+            if (used > 0)
             {
-                await _stream.WriteAsync(_batch[0].Bytes, 0, total, _lifetime.Token).ConfigureAwait(false);
-            }
-            else if (total <= 2 * CoalesceBytes)
-            {
-                byte[] combined = new byte[total];
-                int offset = 0;
-                foreach (PendingWrite write in _batch)
-                {
-                    Buffer.BlockCopy(write.Bytes, 0, combined, offset, write.Bytes.Length);
-                    offset += write.Bytes.Length;
-                }
-
-                await _stream.WriteAsync(combined, 0, total, _lifetime.Token).ConfigureAwait(false);
-            }
-            else
-            {
-                // A large frame joined the batch: don't copy it, write the frames one after another.
-                foreach (PendingWrite write in _batch)
-                {
-                    await _stream.WriteAsync(write.Bytes, 0, write.Bytes.Length, _lifetime.Token).ConfigureAwait(false);
-                }
+                await _stream.WriteAsync(buffer!, 0, used, token).ConfigureAwait(false);
             }
 
             if (_writeSignal.CurrentCount == 0)
             {
-                await _stream.FlushAsync(_lifetime.Token).ConfigureAwait(false);
+                await _stream.FlushAsync(token).ConfigureAwait(false);
             }
 
             Volatile.Write(ref _lastSentMs, MonotonicClock.NowMs);
-            foreach (PendingWrite write in _batch)
+            foreach (OutgoingFrame written in _batch)
             {
-                write.Frame.Written?.TrySetResult(true);
+                written.Written?.TrySetResult(true);
             }
         }
         catch
         {
-            foreach (PendingWrite write in _batch)
+            foreach (OutgoingFrame failed in _batch)
             {
-                write.Frame.Written?.TrySetResult(false);
+                failed.Written?.TrySetResult(false);
             }
 
             throw;
@@ -919,6 +945,107 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         finally
         {
             _batch.Clear();
+            if (buffer is not null)
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Writes a frame larger than <see cref="CoalesceBytes"/> without copying its payload into a frame buffer: the header
+    /// goes from a small pooled buffer, the payload straight from the caller's array, then the tag. With a MAC, the payload
+    /// goes out in <see cref="WriteSliceSize"/> slices and the next slice is hashed while the previous one is being written,
+    /// so the receiver (which hashes as data arrives) works in parallel with this side.
+    /// </summary>
+    private async Task WriteLargeFrameAsync(OutgoingFrame frame, CancellationToken token)
+    {
+        int actionLength = frame.Action?.Length ?? 0;
+        int prefixLength = frame.Prefix?.Length ?? 0;
+        int headLength = FrameCodec.HeaderSize + actionLength + prefixLength;
+        byte[] head = ArrayPool<byte>.Shared.Rent(headLength + 1 + FrameMac.TagSize);
+        Task? pending = null;
+        try
+        {
+            FrameCodec.WriteHeader(head, 0, frame.Kind, frame.Flags, ++_sendSequence, frame.CorrelationId, frame.TimeoutMs, actionLength, frame.PayloadLength);
+            if (actionLength > 0)
+            {
+                Buffer.BlockCopy(frame.Action!, 0, head, FrameCodec.HeaderSize, actionLength);
+            }
+
+            if (prefixLength > 0)
+            {
+                Buffer.BlockCopy(frame.Prefix!, 0, head, FrameCodec.HeaderSize + actionLength, prefixLength);
+            }
+
+            byte[] payload = frame.Payload;
+            if (_mac is { Incremental: false } oneShot)
+            {
+                // AES-GCM is fast enough to tag the whole frame before writing it, and needs it in one go: the head
+                // (header, action, the payload's first byte) and the rest of the payload.
+                int signedHead = headLength;
+                int restStart = 0;
+                if (prefixLength == 0 && payload.Length > 0)
+                {
+                    head[headLength] = payload[0];
+                    signedHead++;
+                    restStart = 1;
+                }
+                else if (prefixLength > 1)
+                {
+                    throw new InvalidOperationException("A payload prefix is at most one byte.");
+                }
+
+                oneShot.SignParts(head.AsSpan(0, signedHead), payload.AsSpan(restStart), head.AsSpan(headLength + 1, FrameMac.TagSize));
+                pending = _stream.WriteAsync(head, 0, headLength, token);
+                await pending.ConfigureAwait(false);
+                pending = _stream.WriteAsync(payload, 0, payload.Length, token);
+                await pending.ConfigureAwait(false);
+                pending = _stream.WriteAsync(head, headLength + 1, FrameMac.TagSize, token);
+                await pending.ConfigureAwait(false);
+                pending = null;
+                return;
+            }
+
+            _mac?.AppendSend(head, 0, headLength);
+            pending = _stream.WriteAsync(head, 0, headLength, token);
+
+            int slice = _mac is null ? Math.Max(1, payload.Length) : WriteSliceSize;
+            for (int offset = 0; offset < payload.Length; offset += slice)
+            {
+                int count = Math.Min(slice, payload.Length - offset);
+                _mac?.AppendSend(payload, offset, count);
+                await pending.ConfigureAwait(false);
+                pending = _stream.WriteAsync(payload, offset, count, token);
+            }
+
+            if (_mac is not null)
+            {
+                _mac.FinishSend(head, headLength);
+                await pending.ConfigureAwait(false);
+                pending = _stream.WriteAsync(head, headLength, FrameMac.TagSize, token);
+            }
+
+            await pending.ConfigureAwait(false);
+            pending = null;
+        }
+        finally
+        {
+            if (pending is not null)
+            {
+                // Don't give the header buffer back while a write may still read it.
+                try
+                {
+                    await pending.ConfigureAwait(false);
+                }
+#pragma warning disable CA1031 // The original exception is the one that matters.
+                catch
+#pragma warning restore CA1031
+                {
+                }
+            }
+
+            ArrayPool<byte>.Shared.Return(head);
         }
     }
 
@@ -949,7 +1076,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                 _options.HandlerSynchronizationContext,
                 async () =>
                 {
-                    await command.Entry.InvokeAsync(command.Frame.Payload, context, token).ConfigureAwait(false);
+                    await command.Entry.InvokeAsync(command.Frame.Body, context, token).ConfigureAwait(false);
                     return true;
                 }).ConfigureAwait(false);
         }
@@ -964,6 +1091,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         }
         finally
         {
+            command.Frame.Release();
             ReleaseInbound(command.Frame.PayloadLength);
         }
     }
@@ -1037,12 +1165,14 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         // Permissions first, so a peer can't probe which actions exist.
         if (CheckPermission(frame) is byte[] denied)
         {
+            frame.Release();
             SendResult(FrameKind.Response, frame.CorrelationId, denied);
             return;
         }
 
         if (!_requestHandlers.TryGet(frame.Action, out RequestHandlerEntry? entry))
         {
+            frame.Release();
             _logger.Write(IpcLogLevel.Debug, IpcEventIds.RequestHandlerNotFound, $"No request handler for '{frame.Action}' (from {Peer}).");
             SendResult(FrameKind.Response, frame.CorrelationId, ResultCodec.EncodeFailure(IpcStatus.NotFound, IpcErrorCodes.None, $"No handler for action '{frame.Action}'."));
             return;
@@ -1050,6 +1180,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
 
         if (!_requestSlots.Wait(0))
         {
+            frame.Release();
             _logger.Write(IpcLogLevel.Warning, IpcEventIds.RequestRejectedBusy, $"Rejected '{frame.Action}' from {Peer}: {_options.MaxConcurrentRequests} requests already running.");
             SendResult(FrameKind.Response, frame.CorrelationId, ResultCodec.EncodeFailure(IpcStatus.Busy, IpcErrorCodes.None, "Too many requests are running."));
             return;
@@ -1057,6 +1188,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
 
         if (!TryReserveInbound(frame.PayloadLength))
         {
+            frame.Release();
             _requestSlots.Release();
             _logger.Write(IpcLogLevel.Warning, IpcEventIds.RequestRejectedBusy, $"Rejected '{frame.Action}' from {Peer}: more than {BufferedInboundLimit} bytes of request and command data are already held.");
             SendResult(FrameKind.Response, frame.CorrelationId, ResultCodec.EncodeFailure(IpcStatus.Busy, IpcErrorCodes.None, "Too much request data is waiting to be handled."));
@@ -1067,6 +1199,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         if (!_inbound.TryAdd(frame.CorrelationId, inbound))
         {
             inbound.Dispose();
+            frame.Release();
             ReleaseInbound(frame.PayloadLength);
             _requestSlots.Release();
             throw new IpcProtocolViolationException($"Duplicate request id {frame.CorrelationId}.");
@@ -1089,12 +1222,14 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
 
     private async Task RunRequestAsync(Frame frame, RequestHandlerEntry entry, InboundRequest inbound)
     {
-        byte[] result;
+        byte[] result = ResultCodec.SuccessPrefix;
+        byte[]? body = null;
+        bool success = false;
         try
         {
             var context = new IpcRequestContext(this, frame.Action, frame.CorrelationId);
             CancellationToken token = inbound.Token;
-            byte[] body = await HandlerInvoker.Run(_options.HandlerSynchronizationContext, () => entry.InvokeAsync(frame.Payload, context, token)).ConfigureAwait(false);
+            body = await HandlerInvoker.Run(_options.HandlerSynchronizationContext, () => entry.InvokeAsync(frame.Body, context, token)).ConfigureAwait(false);
             if (body.Length > _peerMaxMessageSize)
             {
                 _logger.Write(IpcLogLevel.Error, IpcEventIds.RequestHandlerFailed, $"Response to '{frame.Action}' is {body.Length} bytes; {Peer} accepts at most {_peerMaxMessageSize}.");
@@ -1102,7 +1237,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
             }
             else
             {
-                result = ResultCodec.EncodeSuccess(body);
+                success = true;
             }
         }
         catch (OperationCanceledException) when (inbound.IsCancellationRequested)
@@ -1131,11 +1266,20 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         {
             _inbound.TryRemove(frame.CorrelationId, out _);
             inbound.Dispose();
+            frame.Release();
             ReleaseInbound(frame.PayloadLength);
             _requestSlots.Release();
         }
 
-        SendResult(FrameKind.Response, frame.CorrelationId, result);
+        if (success)
+        {
+            // The status byte goes in front of the body without copying the body.
+            EnqueueControl(new OutgoingFrame(FrameKind.Response, frame.CorrelationId, body!, prefix: ResultCodec.SuccessPrefix));
+        }
+        else
+        {
+            SendResult(FrameKind.Response, frame.CorrelationId, result);
+        }
     }
 
     private void DispatchCommand(Frame frame)
@@ -1143,6 +1287,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         bool ack = frame.HasFlag(FrameFlags.AckRequired);
         if (CheckPermission(frame) is byte[] denied)
         {
+            frame.Release();
             if (ack)
             {
                 SendResult(FrameKind.CommandAck, frame.CorrelationId, denied);
@@ -1153,6 +1298,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
 
         if (!_commandHandlers.TryGet(frame.Action, out CommandHandlerEntry? entry))
         {
+            frame.Release();
             _logger.Write(IpcLogLevel.Debug, IpcEventIds.CommandHandlerNotFound, $"No command handler for '{frame.Action}' (from {Peer}).");
             if (ack)
             {
@@ -1164,6 +1310,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
 
         if (!TryReserveInbound(frame.PayloadLength))
         {
+            frame.Release();
             _logger.Write(IpcLogLevel.Warning, IpcEventIds.CommandHandlerFailed, $"Dropped command '{frame.Action}' from {Peer}: more than {BufferedInboundLimit} bytes of request and command data are already held.");
             if (ack)
             {
@@ -1175,6 +1322,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
 
         if (!_commandQueue.Writer.TryWrite(new QueuedCommand(frame, entry)))
         {
+            frame.Release();
             ReleaseInbound(frame.PayloadLength);
             _logger.Write(IpcLogLevel.Warning, IpcEventIds.CommandHandlerFailed, $"Dropped command '{frame.Action}' from {Peer}: {_options.MaxQueuedCommands} commands already queued.");
             if (ack)
@@ -1270,25 +1418,33 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
             return IpcResult<TResponse>.Failure(exchange.Status, IpcErrorCodes.None, exchange.Message);
         }
 
-        if (!TryDecodeResult(exchange.Response, out DecodedResult result))
-        {
-            return IpcResult<TResponse>.Failure(IpcStatus.Disconnected, IpcErrorCodes.None, "The peer sent an invalid response and the session was closed.");
-        }
-
-        if (result.Status != IpcStatus.Success)
-        {
-            return IpcResult<TResponse>.Failure(result.Status, result.ErrorCode, result.Message);
-        }
-
         try
         {
-            return IpcResult<TResponse>.Success(responseSerializer.Deserialize(result.Body.AsSpan()));
-        }
+            if (!TryDecodeResult(exchange.Response, out DecodedResult result))
+            {
+                return IpcResult<TResponse>.Failure(IpcStatus.Disconnected, IpcErrorCodes.None, "The peer sent an invalid response and the session was closed.");
+            }
+
+            if (result.Status != IpcStatus.Success)
+            {
+                return IpcResult<TResponse>.Failure(result.Status, result.ErrorCode, result.Message);
+            }
+
+            try
+            {
+                return IpcResult<TResponse>.Success(responseSerializer.Deserialize(result.Body.AsSpan()));
+            }
 #pragma warning disable CA1031 // Any serializer failure becomes an error result.
-        catch (Exception)
+            catch (Exception)
 #pragma warning restore CA1031
+            {
+                return IpcResult<TResponse>.Failure(IpcStatus.Error, IpcErrorCodes.InvalidPayload, "The response could not be deserialized.");
+            }
+        }
+        finally
         {
-            return IpcResult<TResponse>.Failure(IpcStatus.Error, IpcErrorCodes.InvalidPayload, "The response could not be deserialized.");
+            // The response payload may be a pooled buffer; nothing refers to it once it is deserialized.
+            exchange.Response.Release();
         }
     }
 
@@ -1327,12 +1483,19 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
             return new IpcResult(exchange.Status, IpcErrorCodes.None, exchange.Message);
         }
 
-        if (!TryDecodeResult(exchange.Response, out DecodedResult result))
+        try
         {
-            return new IpcResult(IpcStatus.Disconnected, IpcErrorCodes.None, "The peer sent an invalid acknowledgement and the session was closed.");
-        }
+            if (!TryDecodeResult(exchange.Response, out DecodedResult result))
+            {
+                return new IpcResult(IpcStatus.Disconnected, IpcErrorCodes.None, "The peer sent an invalid acknowledgement and the session was closed.");
+            }
 
-        return new IpcResult(result.Status, result.ErrorCode, result.Message);
+            return new IpcResult(result.Status, result.ErrorCode, result.Message);
+        }
+        finally
+        {
+            exchange.Response.Release();
+        }
     }
 
     /// <summary>Sends a frame and completes once it is written.</summary>
@@ -1726,7 +1889,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     {
         try
         {
-            result = ResultCodec.Decode(frame.Payload);
+            result = ResultCodec.Decode(frame.Payload, frame.PayloadLength);
             return true;
         }
         catch (IpcProtocolViolationException ex)
@@ -1789,19 +1952,6 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         public IpcStatus Status { get; }
 
         public string Message { get; }
-    }
-
-    private readonly struct PendingWrite
-    {
-        public PendingWrite(OutgoingFrame frame, byte[] bytes)
-        {
-            Frame = frame;
-            Bytes = bytes;
-        }
-
-        public OutgoingFrame Frame { get; }
-
-        public byte[] Bytes { get; }
     }
 
     private sealed class QueuedCommand

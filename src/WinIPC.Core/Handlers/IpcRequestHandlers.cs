@@ -87,7 +87,7 @@ internal abstract class RequestHandlerEntry
     public TimeSpan? Timeout { get; }
 
     /// <summary>Deserializes, runs the handler and serializes the response.</summary>
-    public abstract Task<byte[]> InvokeAsync(byte[] payload, IpcRequestContext context, CancellationToken cancellationToken);
+    public abstract Task<byte[]> InvokeAsync(ReadOnlyMemory<byte> payload, IpcRequestContext context, CancellationToken cancellationToken);
 }
 
 internal sealed class RequestHandlerEntry<TRequest, TResponse> : RequestHandlerEntry
@@ -108,12 +108,12 @@ internal sealed class RequestHandlerEntry<TRequest, TResponse> : RequestHandlerE
         _handler = handler;
     }
 
-    public override async Task<byte[]> InvokeAsync(byte[] payload, IpcRequestContext context, CancellationToken cancellationToken)
+    public override async Task<byte[]> InvokeAsync(ReadOnlyMemory<byte> payload, IpcRequestContext context, CancellationToken cancellationToken)
     {
         TRequest request;
         try
         {
-            request = _requestSerializer.Deserialize(payload);
+            request = _requestSerializer.Deserialize(payload.Span);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

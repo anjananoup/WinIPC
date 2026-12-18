@@ -13,13 +13,13 @@ using WinIPC.Windows;
 
 // WinIPC benchmarks. A plain console app with no benchmark framework, so it also runs as a Native AOT binary.
 //
-//   WinIPC.Benchmarks [all|latency|throughput|events|transfer] [--pipes] [--hmac|--no-hmac] [--size 10GB] [--chunk 2MB]
+//   WinIPC.Benchmarks [all|latency|throughput|events|transfer] [--pipes] [--hmac|--gcm|--no-hmac] [--size 10GB] [--chunk 2MB]
 //
 // --pipes uses named pipes (Windows); the default is the in-memory transport, which measures the library itself.
 // Results are indicative: run on an idle machine, Release build, and compare runs on the same machine only.
 
 var settings = Settings.Parse(args);
-Console.WriteLine($"WinIPC benchmarks: {settings.TransportName}, integrity {(settings.Hmac ? "HMAC" : "none")}, {RuntimeInformation.OSDescription}, {RuntimeInformation.FrameworkDescription}, {Environment.ProcessorCount} CPUs");
+Console.WriteLine($"WinIPC benchmarks: {settings.TransportName}, integrity {settings.Integrity}, {RuntimeInformation.OSDescription}, {RuntimeInformation.FrameworkDescription}, {Environment.ProcessorCount} CPUs");
 
 switch (settings.Mode)
 {
@@ -42,7 +42,7 @@ switch (settings.Mode)
         await Benchmarks.TransferAsync(settings);
         break;
     default:
-        Console.WriteLine("Usage: WinIPC.Benchmarks [all|latency|throughput|events|transfer] [--pipes] [--no-hmac] [--size 1GB] [--chunk 2MB]");
+        Console.WriteLine("Usage: WinIPC.Benchmarks [all|latency|throughput|events|transfer] [--pipes] [--hmac|--gcm|--no-hmac] [--size 1GB] [--chunk 2MB]");
         return 1;
 }
 
@@ -54,7 +54,7 @@ internal sealed class Settings
 
     public bool Pipes { get; private set; }
 
-    public bool Hmac { get; private set; } = true;
+    public IpcMessageIntegrity Integrity { get; private set; } = IpcMessageIntegrity.Auto;
 
     public long TransferSize { get; private set; } = 1L << 30;
 
@@ -73,10 +73,13 @@ internal sealed class Settings
                     s.Pipes = true;
                     break;
                 case "--hmac":
-                    s.Hmac = true;
+                    s.Integrity = IpcMessageIntegrity.Hmac;
+                    break;
+                case "--gcm":
+                    s.Integrity = IpcMessageIntegrity.AesGcm;
                     break;
                 case "--no-hmac":
-                    s.Hmac = false;
+                    s.Integrity = IpcMessageIntegrity.None;
                     break;
                 case "--size" when i + 1 < args.Length:
                     s.TransferSize = ParseSize(args[++i]);
@@ -239,7 +242,7 @@ internal static class Benchmarks
             IIpcTransport transport = settings.CreateTransport();
             using IpcHost host = new IpcHostBuilder(endpoint).UseTransport(transport).Configure(o =>
             {
-                o.Security.MessageIntegrity = settings.Hmac ? IpcMessageIntegrity.Hmac : IpcMessageIntegrity.None;
+                o.Security.MessageIntegrity = settings.Integrity;
                 o.MaxConnections = Math.Max(o.MaxConnections, subscribers + 4);
             }).Build();
             host.Events.Topic("tick", t => t.MaxQueuedEvents = 2 * Batch);
@@ -257,7 +260,7 @@ internal static class Benchmarks
                     IpcClient client = new IpcClientBuilder(endpoint).UseTransport(transport)
                         .Configure(o =>
                         {
-                            o.Security.MessageIntegrity = settings.Hmac ? IpcMessageIntegrity.Hmac : IpcMessageIntegrity.None;
+                            o.Security.MessageIntegrity = settings.Integrity;
                             o.MaxQueuedReceivedEvents = 4 * Batch;
                         }).Build();
                     clients.Add(client);
@@ -381,7 +384,7 @@ internal static class Benchmarks
         {
             string endpoint = NextEndpoint();
             IIpcTransport transport = settings.CreateTransport();
-            IpcMessageIntegrity integrity = settings.Hmac ? IpcMessageIntegrity.Hmac : IpcMessageIntegrity.None;
+            IpcMessageIntegrity integrity = settings.Integrity;
             IpcHost host = new IpcHostBuilder(endpoint).UseTransport(transport).Configure(o =>
             {
                 o.Security.MessageIntegrity = integrity;

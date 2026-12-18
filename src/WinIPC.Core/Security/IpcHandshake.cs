@@ -16,13 +16,30 @@ public enum IpcHandshakeMode : byte
     Custom = 4,
 }
 
-/// <summary>Checks on every frame after the handshake. Both sides must use the same setting.</summary>
+/// <summary>
+/// Checks on every frame after the handshake: a 16-byte tag with per-session, per-direction keys, plus sequence numbers.
+/// The two sides must agree: <see cref="None"/> only connects to <see cref="None"/>, and <see cref="Auto"/> settles on
+/// <see cref="Hmac"/> or <see cref="AesGcm"/>. WinIPC never falls back to <see cref="None"/>.
+/// </summary>
 public enum IpcMessageIntegrity : byte
 {
     /// <summary>No per-frame check. Only for transports that are already authenticated end to end, or for debugging.</summary>
     None = 0,
-    /// <summary>HMAC-SHA256 (truncated to 16 bytes) over every frame with a per-session key, plus sequence numbers. Default.</summary>
+
+    /// <summary>HMAC-SHA256, truncated to 16 bytes. Works everywhere, including .NET Framework; about 1.3 GB/s per core.</summary>
     Hmac = 1,
+
+    /// <summary>
+    /// AES-256-GCM used as a MAC (GMAC), with the frame's sequence number as the nonce. Only on the .NET 8 build and CPUs
+    /// with AES instructions; roughly 15 times faster than <see cref="Hmac"/>, which matters for large messages.
+    /// </summary>
+    AesGcm = 2,
+
+    /// <summary>
+    /// Default. <see cref="AesGcm"/> when both sides support it, otherwise <see cref="Hmac"/>. Connects to peers set to
+    /// <see cref="Hmac"/> or <see cref="AesGcm"/>, and to older WinIPC versions that only know <see cref="Hmac"/>.
+    /// </summary>
+    Auto = 3,
 }
 
 /// <summary>The handshake mode and the material it needs. Immutable.</summary>

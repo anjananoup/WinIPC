@@ -34,8 +34,9 @@ Console.WriteLine("|---|---|---|---|---|---|---|");
 var subjects = new List<ISubject>();
 if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
 {
-    subjects.Add(new WinIpcSubject(hmac: true));
-    subjects.Add(new WinIpcSubject(hmac: false));
+    subjects.Add(new WinIpcSubject(IpcMessageIntegrity.Auto));
+    subjects.Add(new WinIpcSubject(IpcMessageIntegrity.Hmac));
+    subjects.Add(new WinIpcSubject(IpcMessageIntegrity.None));
 }
 
 subjects.Add(new RawPipeSubject());
@@ -132,21 +133,26 @@ internal interface ISubject : IAsyncDisposable
 
 internal sealed class WinIpcSubject : ISubject
 {
-    private readonly bool _hmac;
+    private readonly IpcMessageIntegrity _integrity;
     private IpcHost? _host;
     private IpcClient? _client;
 
-    public WinIpcSubject(bool hmac) => _hmac = hmac;
+    public WinIpcSubject(IpcMessageIntegrity integrity) => _integrity = integrity;
 
-    public string Name => "WinIPC 1.0.0-rc.1";
+    public string Name => "WinIPC 1.0.0-rc.2";
 
-    public string Setup => _hmac ? "defaults (handshake, peer checks, per-frame HMAC)" : "per-frame HMAC off";
+    public string Setup => _integrity switch
+    {
+        IpcMessageIntegrity.Auto => "defaults (handshake, peer checks, per-frame AES-GCM tag)",
+        IpcMessageIntegrity.Hmac => "per-frame HMAC-SHA256 (the .NET Framework build's default)",
+        _ => "per-frame integrity off",
+    };
 
     public bool SupportsConcurrency => true;
 
     public async Task StartAsync(string pipeName)
     {
-        IpcMessageIntegrity integrity = _hmac ? IpcMessageIntegrity.Hmac : IpcMessageIntegrity.None;
+        IpcMessageIntegrity integrity = _integrity;
         _host = new IpcHostBuilder(pipeName).UseNamedPipes().Configure(o =>
         {
             o.Security.MessageIntegrity = integrity;

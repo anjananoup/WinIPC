@@ -47,6 +47,9 @@ jobs:
       - name: Benchmarks over named pipes (indicative; shared CI runner)
         run: dotnet run --project benchmarks/WinIPC.Benchmarks -c Release --no-build -- all --pipes --size 1GB
 
+      - name: Benchmarks with HMAC instead of AES-GCM (indicative)
+        run: dotnet run --project benchmarks/WinIPC.Benchmarks -c Release --no-build -- latency --pipes --hmac
+
       - name: Pack
         run: dotnet pack WinIPC.sln -c Release --no-build -o artifacts/packages
 
