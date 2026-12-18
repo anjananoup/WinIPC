@@ -118,6 +118,21 @@ public class FrameReaderTests
         }
     }
 
+    [Theory]
+    [MemberData(nameof(Integrities))]
+    public void A_frame_whose_header_claims_a_longer_action_fails_the_check_instead_of_throwing(IpcMessageIntegrity integrity)
+    {
+        if (integrity == IpcMessageIntegrity.None)
+        {
+            return;
+        }
+
+        (FrameMac? send, FrameMac? receive) = Macs(integrity);
+        byte[] bytes = FrameCodec.Encode(FrameKind.Request, FrameFlags.None, 1, 0, 0, FrameCodec.EncodeAction("a"), Payload(3, 1), send);
+        bytes[6] = 0xFF; // action length 255, longer than the frame
+        Assert.False(receive!.VerifyContiguous(bytes, 0, bytes.Length - FrameMac.TagSize));
+    }
+
     [Fact]
     public async Task A_stream_that_ends_inside_a_frame_is_an_error_and_a_clean_end_is_null()
     {

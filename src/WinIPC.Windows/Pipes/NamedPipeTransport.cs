@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using WinIPC.Windows.Pipes;
+using WinIPC.Windows.Security;
 
 namespace WinIPC.Windows;
 
@@ -17,10 +18,15 @@ public sealed class NamedPipeTransport : IIpcTransport
     private readonly NamedPipeTransportOptions _options;
 
     /// <summary>Creates the transport.</summary>
+    /// <remarks>
+    /// On the netstandard2.0 build (.NET Framework), creating the transport also makes AES-GCM frame tags available
+    /// through Windows CNG, so <see cref="IpcMessageIntegrity.Auto"/> can agree on AES-GCM as the .NET 8 build does.
+    /// </remarks>
     public NamedPipeTransport(NamedPipeTransportOptions? options = null)
     {
         _options = options ?? new NamedPipeTransportOptions();
         _options.Validate();
+        CngAesGcm.Register();
     }
 
     /// <inheritdoc />

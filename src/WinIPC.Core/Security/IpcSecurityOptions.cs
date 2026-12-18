@@ -145,7 +145,7 @@ public sealed class IpcSecurityOptions
 
         if (MessageIntegrity == IpcMessageIntegrity.AesGcm && !Protocol.FrameMac.AesGcmSupported)
         {
-            throw new PlatformNotSupportedException("Security.MessageIntegrity AesGcm needs the .NET 8 build of WinIPC and a CPU with AES instructions. Use Auto to fall back to Hmac.");
+            throw new PlatformNotSupportedException("Security.MessageIntegrity AesGcm needs the .NET 8 build of WinIPC with a CPU that has AES instructions, or, on .NET Framework, the named-pipe transport from WinIPC.Windows (which provides it through Windows CNG). Use Auto to fall back to Hmac.");
         }
 
         if (PeerExitGracePeriod < TimeSpan.Zero || PeerExitGracePeriod > TimeSpan.FromMinutes(1))

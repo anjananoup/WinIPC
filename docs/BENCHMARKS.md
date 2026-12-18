@@ -38,6 +38,16 @@ GitHub Actions `windows-latest`, 4 CPUs, Windows 10.0.26100, .NET 8. Both column
 
 With four threads tagging at once (separate keys), the per-frame costs stay about the same for both algorithms.
 
+**AES-GCM on .NET Framework (after rc.2).** The netstandard2.0 build tags frames with AES-GCM through Windows CNG. The `crypto` mode measures it on Windows through the library's own frame MACs. CI run of the change (`windows-latest`):
+
+| Frame | HMAC-SHA256 | AES-GCM (.NET 8) | AES-GCM (CNG, the .NET Framework path) |
+|---|---|---|---|
+| 64 B | 0.23 µs | 0.30 µs | 0.50 µs |
+| 4 KB | 2.83 µs (1.4 GB/s) | 0.89 µs (4.6 GB/s) | 1.00 µs (4.1 GB/s) |
+| 1 MB | 671 µs (1.6 GB/s) | 150 µs (7.0 GB/s) | 151 µs (7.0 GB/s) |
+
+From a few KB up, CNG is as fast as .NET 8's AES-GCM, about 4.4 times HMAC. On tiny frames its per-call cost adds about a quarter of a microsecond, which a round trip of 25 µs or more doesn't notice. The HMAC column is .NET 8's; .NET Framework's HMAC is no faster.
+
 **What changed in rc.2.** A 1 MB echo used to allocate seven 1 MB arrays, hash 4 MB with HMAC and copy the payload several times. Now:
 
 - Large frames are written straight from the payload. Small frames are coalesced into one pooled buffer, and a success response no longer copies its body to add the status byte.
@@ -116,5 +126,5 @@ Linux VM, 4 CPUs, .NET 8 Native AOT build, HMAC on (measured with rc.1).
 - **Requests of a few MB are fine; use streams for bulk data.** A 1 MB request takes about 1–2 ms on these machines. A stream adds flow control, resume and an end-to-end SHA-256, runs at 400–550 MB/s, and never holds a whole file in memory.
 - **Keep several sends in flight for throughput.** A send completes once its frame is written, so a loop that awaits one send at a time gets about 50–75k/s on .NET 8 (slower on .NET Framework, whose pipe async I/O costs more). Starting several sends and awaiting them together lets the session write them in one go.
 - **Fan-out costs one frame tag per subscriber,** because each session has its own key. With 100 subscribers, expect about 10–13k events/s on 4 cores (1–1.3 M deliveries/s) over named pipes. Raise `IpcTopicOptions.MaxQueuedEvents` for bursty topics.
-- **Keep `MessageIntegrity` on `Auto`.** It picks AES-GCM where both sides can use it and HMAC otherwise (the .NET Framework build), and costs almost nothing on small messages either way.
+- **Keep `MessageIntegrity` on `Auto`.** It picks AES-GCM where both sides can use it (on .NET Framework through Windows CNG) and HMAC otherwise, and costs almost nothing on small messages either way.
 - **Chunk size barely matters above 64 KB.** 2 MB, the default, keeps the frame count and working set low.

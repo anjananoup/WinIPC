@@ -112,7 +112,7 @@ Rules add up: a peer gets the union of the grants of every rule it matches, and 
 |---|---|---|---|
 | `Auto` (default) | AES-GCM tag where both sides support it, else HMAC-SHA256; never `None` | None known; no encryption | **Always**, unless a policy names an algorithm |
 | `Hmac` | HMAC-SHA256, 16-byte tag, all platforms | Slower on large messages (about 2 GB/s per core) | A policy requires HMAC |
-| `AesGcm` | GMAC tag, net8.0 with AES instructions (about 10 GB/s per core) | `Build()` throws where unsupported; refuses `Hmac`-only peers | You'd rather fail than use HMAC |
+| `AesGcm` | GMAC tag (about 10 GB/s per core): net8.0 with AES instructions, or .NET Framework through Windows CNG with the named-pipe transport | `Build()` throws where unsupported; refuses `Hmac`-only peers | You'd rather fail than use HMAC |
 | `None` | No tag | A holder of a duplicate connection handle can inject, change, replay or drop frames | Debugging, or a transport authenticated end to end |
 
 `CheckPeerLiveness` (default on) closes a session whose peer process exited while frames keep arriving. `PeerExitGracePeriod` (default 2 s) is how long already-sent frames are accepted after the exit. Leave both as they are.
