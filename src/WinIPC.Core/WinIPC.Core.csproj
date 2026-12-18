@@ -15,5 +15,6 @@
   <ItemGroup>
     <InternalsVisibleTo Include="WinIPC.Windows" />
     <InternalsVisibleTo Include="WinIPC.Tests" />
+    <InternalsVisibleTo Include="WinIPC.Benchmarks" />
   </ItemGroup>
 </Project>

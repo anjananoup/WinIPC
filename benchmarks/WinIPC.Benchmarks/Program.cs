@@ -240,6 +240,44 @@ internal static class Benchmarks
             return perThread.Average();
         }
 
+        // The library's frame MACs, including the CNG AES-GCM that the .NET Framework build uses (same native code).
+        if (OperatingSystem.IsWindows() && WinIPC.Windows.Security.CngAesGcm.IsAvailable)
+        {
+            Console.WriteLine();
+            Console.WriteLine("Frame tags through the library (FrameMac.Sign); CNG AES-GCM is what the .NET Framework build uses:");
+            Console.WriteLine();
+            Console.WriteLine("| Frame | HMAC-SHA256 | AES-GCM (.NET 8) | AES-GCM (CNG) |");
+            Console.WriteLine("|---|---|---|---|");
+            byte[] frameKey = new byte[32];
+            using WinIPC.Protocol.FrameMac hmacMac = WinIPC.Protocol.FrameMac.Create(IpcMessageIntegrity.Hmac, frameKey, frameKey);
+            using WinIPC.Protocol.FrameMac managedMac = new WinIPC.Protocol.GcmFrameMac(frameKey, frameKey);
+            using WinIPC.Protocol.FrameMac cngMac = WinIPC.Windows.Security.CngAesGcm.Create(frameKey, frameKey);
+            foreach (int size in new[] { 64, 300, 4096, 64 * 1024, 1024 * 1024 })
+            {
+                // A zeroed header means no action; the tag goes in the 16 bytes after the frame.
+                byte[] frame = new byte[size + WinIPC.Protocol.FrameMac.TagSize];
+                int iterations = Math.Max(20, (int)(200L * 1024 * 1024 / size));
+                Console.WriteLine($"| {Size(size)} | {Cost(hmacMac)} | {Cost(managedMac)} | {Cost(cngMac)} |");
+
+                string Cost(WinIPC.Protocol.FrameMac mac)
+                {
+                    for (int i = 0; i < Math.Max(5, iterations / 10); i++)
+                    {
+                        mac.Sign(frame, size);
+                    }
+
+                    var watch = Stopwatch.StartNew();
+                    for (int i = 0; i < iterations; i++)
+                    {
+                        mac.Sign(frame, size);
+                    }
+
+                    double us = watch.Elapsed.TotalMilliseconds * 1000 / iterations;
+                    return $"{us:F2} µs ({size / us:F0} MB/s)";
+                }
+            }
+        }
+
         static string Size(int bytes) => bytes >= 1024 * 1024 ? $"{bytes / (1024 * 1024)} MB" : bytes >= 1024 ? $"{bytes / 1024} KB" : $"{bytes} B";
     }
 
