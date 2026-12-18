@@ -158,6 +158,15 @@ internal sealed class ResumeStore
         }
     }
 
+    /// <summary>Deletes partial files whose resume window has passed.</summary>
+    public void PurgeExpiredNow()
+    {
+        lock (_lock)
+        {
+            PurgeExpired();
+        }
+    }
+
     /// <summary>Deletes every kept partial file.</summary>
     public void Clear()
     {

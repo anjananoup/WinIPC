@@ -73,15 +73,14 @@ internal sealed class IncomingTransfer
             return;
         }
 
+        // On a violation the read loop returns the buffer; returning it here too would hand it out twice.
         if (state == Deciding)
         {
-            _channel.Pool.Return(frame.Payload);
             throw new IpcProtocolViolationException($"Chunk for stream {_id} before it was accepted.");
         }
 
         if (Interlocked.Increment(ref _queuedChunks) > _window)
         {
-            _channel.Pool.Return(frame.Payload);
             throw new IpcProtocolViolationException($"Stream {_id} sent more than {_window} chunks without waiting for acknowledgements.");
         }
 
@@ -143,6 +142,7 @@ internal sealed class IncomingTransfer
     private async Task<bool> PrepareAsync()
     {
         _window = _channel.Options.MaxChunksInFlight;
+        _handlers.Resume.PurgeExpiredNow();
         string fileName = FileNames.Sanitize(_open.FileName);
         if (TotalSize > Options.MaxFileSize)
         {
@@ -427,8 +427,19 @@ internal sealed class IncomingTransfer
 
                 break;
             case IpcOverwritePolicy.AutoRename:
-                final = FileNames.NextFreeName(final);
-                break;
+                // Another transfer may take the same free name at the same moment; try the next one then.
+                for (int attempt = 0; ; attempt++)
+                {
+                    string candidate = FileNames.NextFreeName(final);
+                    try
+                    {
+                        File.Move(partial, candidate);
+                        return candidate;
+                    }
+                    catch (IOException) when (attempt < 5 && File.Exists(candidate))
+                    {
+                    }
+                }
         }
 
         File.Move(partial, final); // throws if the target exists (Fail, or a race)

@@ -358,6 +358,64 @@ public sealed class StreamTests : IDisposable
     }
 
     [Fact]
+    public async Task A_peer_that_ignores_the_window_loses_its_stream_connection_and_no_buffer_is_handed_out_twice()
+    {
+        const int OddChunk = (64 * 1024) + 12_345; // a pool of its own
+        void Options(IpcOptions o)
+        {
+            o.StreamChunkSize = OddChunk;
+            o.MaxChunksInFlight = 2;
+            o.Security.MessageIntegrity = IpcMessageIntegrity.None;
+        }
+
+        var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using InMemoryPair pair = await InMemoryPair.StartAsync(
+            host => host.Streams.OnFile("w", offer => offer.AcceptToStream(new BlockingStream(gate.Task))),
+            hostOptions: Options,
+            clientOptions: Options);
+        var session = (WinIPC.Sessions.IpcSession)pair.HostSession;
+        byte[] ticket = session.TicketIssuer!(session);
+
+        using IIpcConnection raw = await pair.Transport.ConnectAsync(pair.Host.Endpoint, TimeSpan.FromSeconds(5), CancellationToken.None);
+        long seq = 0;
+        async Task Send(FrameKind kind, long id, byte[]? action, byte[] payload)
+        {
+            byte[] frame = FrameCodec.Encode(kind, FrameFlags.None, ++seq, id, 0, action, payload);
+            await raw.Stream.WriteAsync(frame, 0, frame.Length);
+        }
+
+        await Send(FrameKind.StreamJoin, 0, null, StreamCodec.EncodeJoin(ticket, HandshakeCrypto.StreamJoinProof(session.SessionKey!, ticket), OddChunk));
+        byte[] header = new byte[FrameCodec.HeaderSize];
+        Assert.True(StreamCodec.DecodeJoined((await FrameCodec.ReadAsync(raw.Stream, header, 4096, CancellationToken.None))!.Payload).Accepted);
+        await Send(FrameKind.StreamOpen, 7, FrameCodec.EncodeAction("w"), StreamCodec.EncodeOpen(false, -1, "w.bin", Array.Empty<byte>()));
+        Frame? accept = await FrameCodec.ReadAsync(raw.Stream, header, 4096, CancellationToken.None);
+        Assert.Equal(FrameKind.StreamAccept, accept!.Kind);
+
+        // The receiver is stuck writing the first chunk; four more exceed the window of two.
+        for (long i = 0; i < 5; i++)
+        {
+            byte[] chunk = new byte[8 + OddChunk];
+            System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(chunk, i);
+            await Send(FrameKind.StreamChunk, 7, null, chunk);
+        }
+
+        Assert.True(await TaskTestExtensions.EventuallyAsync(() => pair.HostLog.Entries.Any(e => e.Message.Contains("without waiting for acknowledgements", StringComparison.Ordinal))));
+        gate.TrySetResult(true);
+        await Task.Delay(200);
+
+        ChunkBufferPool pool = ChunkBufferPool.For(OddChunk);
+        var rented = Enumerable.Range(0, 20).Select(_ => pool.Rent()).ToList();
+        for (int i = 0; i < rented.Count; i++)
+        {
+            for (int j = i + 1; j < rented.Count; j++)
+            {
+                Assert.False(ReferenceEquals(rented[i], rented[j]), "a pooled buffer was handed out twice");
+            }
+        }
+        Assert.True(pair.Client.IsConnected); // the primary session survives
+    }
+
+    [Fact]
     public void Stream_options_are_validated()
     {
         Assert.Throws<ArgumentException>(() => new IpcClientBuilder("x").UseInMemory(new InMemoryTransport()).Configure(o => o.StreamChunkSize = 1024).Build());
@@ -376,6 +434,19 @@ public sealed class StreamTests : IDisposable
         public SyncProgress(Action<IpcStreamProgress> report) => _report = report;
 
         public void Report(IpcStreamProgress value) => _report(value);
+    }
+
+    private sealed class BlockingStream : MemoryStream
+    {
+        private readonly Task _gate;
+
+        public BlockingStream(Task gate) => _gate = gate;
+
+        public override async Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            await _gate;
+            await base.WriteAsync(buffer, offset, count, cancellationToken);
+        }
     }
 
     private sealed class NonSeekable : MemoryStream

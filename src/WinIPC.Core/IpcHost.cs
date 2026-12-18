@@ -132,6 +132,7 @@ public sealed class IpcHost : IDisposable
         }
 
         Events.Stop();
+        Streams.Resume.Clear();
 
         _stopping.Dispose();
     }
