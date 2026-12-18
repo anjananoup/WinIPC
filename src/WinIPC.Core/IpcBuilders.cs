@@ -45,6 +45,13 @@ public sealed class IpcHostBuilder
         return this;
     }
 
+    /// <summary>Admits only clients that match at least one of these rules. See <see cref="IpcAppRules"/>.</summary>
+    public IpcHostBuilder AllowApps(Action<IpcAppRules> configure)
+    {
+        Options.Security.AllowedApps(configure);
+        return this;
+    }
+
     /// <summary>Validates the settings and creates the host.</summary>
     public IpcHost Build()
     {
@@ -94,6 +101,13 @@ public sealed class IpcClientBuilder
         }
 
         configure(Options);
+        return this;
+    }
+
+    /// <summary>Connects only to a host that matches at least one of these rules (checked before anything is sent).</summary>
+    public IpcClientBuilder TrustHosts(Action<IpcAppRules> configure)
+    {
+        Options.Security.AllowedApps(configure);
         return this;
     }
 

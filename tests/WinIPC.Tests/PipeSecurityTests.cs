@@ -14,7 +14,7 @@ public class PipeSecurityTests
 {
     private static readonly IIpcSerializer<string> Str = IpcSerializers.Utf8String;
 
-    private static string NewPipeName() => "winipc-sec-" + Guid.NewGuid().ToString("N");
+    internal static string NewPipeName() => "winipc-sec-" + Guid.NewGuid().ToString("N");
 
 #pragma warning disable CA1416 // Guarded by WindowsFact.
     private static string SelfSid() => WindowsSecurity.ReadCurrentProcessToken().UserSid!;
@@ -39,7 +39,7 @@ public class PipeSecurityTests
             || (alias is not null && sddl.IndexOf(";;;" + alias + ")", StringComparison.Ordinal) >= 0);
     }
 
-    private static async Task<IpcHost> StartHostAsync(string name, PipeAccess access)
+    internal static async Task<IpcHost> StartHostAsync(string name, PipeAccess access)
     {
         IpcHost host = new IpcHostBuilder(name).UseNamedPipes(o => o.Access = access).Build();
         host.Requests.Handle("echo", Str, Str, (string s, IpcRequestContext ctx) => s);
@@ -246,11 +246,24 @@ public class PipeSecurityTests
         Assert.True(id.PipeOwnerSid == SelfSid() || id.PipeOwnerSid == "S-1-5-32-544", "Unexpected pipe owner " + id.PipeOwnerSid);
     }
 
+#pragma warning restore CA1416
+}
+
+/// <summary>Counts process-wide handles, so it must not run alongside other tests.</summary>
+[CollectionDefinition("Serial", DisableParallelization = true)]
+public sealed class SerialCollection
+{
+}
+
+[Collection("Serial")]
+public class HandleLeakTests
+{
+#pragma warning disable CA1416 // Guarded by WindowsFact.
     [WindowsFact]
     public async Task Disconnect_releases_the_peer_process_handle()
     {
-        string name = NewPipeName();
-        using IpcHost host = await StartHostAsync(name, PipeAccess.CurrentUser());
+        string name = PipeSecurityTests.NewPipeName();
+        using IpcHost host = await PipeSecurityTests.StartHostAsync(name, PipeAccess.CurrentUser());
         using Process self = Process.GetCurrentProcess();
 
         // Warm up first: the thread pool and pipe I/O create handles on first use.

@@ -48,4 +48,13 @@ public static class IpcEventIds
 
     /// <summary>The transport reported an error.</summary>
     public const int TransportError = 6000;
+
+    /// <summary>The host rejected a client that no peer rule allows.</summary>
+    public const int PeerRejected = 7000;
+    /// <summary>The client refused a host that no trusted-host rule allows.</summary>
+    public const int HostNotTrusted = 7001;
+    /// <summary>A request or command was denied because the peer lacks the permission for the action.</summary>
+    public const int PermissionDenied = 7002;
+    /// <summary>A live session was closed because new rules no longer allow its peer.</summary>
+    public const int AccessRevoked = 7003;
 }

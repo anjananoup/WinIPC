@@ -19,6 +19,12 @@ public interface IIpcSession
     /// <summary>Whether the session is still open.</summary>
     bool IsConnected { get; }
 
+    /// <summary>
+    /// Whether the peer holds a permission, as granted by the peer rule that admitted it. A session admitted without peer
+    /// rules holds every permission.
+    /// </summary>
+    bool HasPermission(string permission);
+
     /// <summary>Sends requests to the peer.</summary>
     IIpcRequestSender Requests { get; }
 
