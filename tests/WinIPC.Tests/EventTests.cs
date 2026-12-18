@@ -255,6 +255,70 @@ public class EventTests
     }
 
     [Fact]
+    public async Task Received_events_are_bounded_by_bytes_while_handlers_are_slow()
+    {
+        using InMemoryPair pair = await InMemoryPair.StartAsync(
+            host => host.Events.Topic("big", t =>
+            {
+                t.MaxMessageSize = 32 * 1024;
+                t.MaxQueuedEvents = 100;
+            }),
+            clientOptions: o => o.MaxQueuedReceivedEventBytes = 64 * 1024);
+        var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var received = new ConcurrentQueue<string>();
+        using IpcSubscription sub = await pair.Client.Events.SubscribeAsync("big", Str, async (string s, IpcEventContext _, CancellationToken _) =>
+        {
+            await gate.Task.ConfigureAwait(false);
+            received.Enqueue(s.Substring(0, 2));
+        });
+
+        // 20 KB each: the first is held by the blocked handler (it still counts), the next two fit, the rest don't.
+        string Body(int i) => i.ToString("D2", CultureInfo.InvariantCulture) + new string('x', 20_000);
+        for (int i = 0; i < 10; i++)
+        {
+            Assert.Equal(1, pair.Host.Events.Publish("big", Body(i), Str));
+        }
+
+        Assert.True(await TaskTestExtensions.EventuallyAsync(() => pair.ClientLog.Entries.Count(e => e.EventId == IpcEventIds.EventDropped) == 7));
+        Assert.Contains(pair.ClientLog.Entries, e => e.EventId == IpcEventIds.EventDropped && e.Message.IndexOf("bytes", StringComparison.Ordinal) >= 0);
+
+        gate.SetResult(true);
+        Assert.True(await TaskTestExtensions.EventuallyAsync(() => received.Count == 3));
+        Assert.Equal(new[] { "00", "01", "02" }, received);
+
+        // Handled events give their bytes back: three more fit again.
+        for (int i = 10; i < 13; i++)
+        {
+            pair.Host.Events.Publish("big", Body(i), Str);
+            Assert.True(await TaskTestExtensions.EventuallyAsync(() => received.Count == i - 6));
+        }
+
+        Assert.Equal(new[] { "00", "01", "02", "10", "11", "12" }, received);
+        Assert.Equal(7, pair.ClientLog.Entries.Count(e => e.EventId == IpcEventIds.EventDropped));
+    }
+
+    [Fact]
+    public async Task An_event_larger_than_the_byte_budget_still_arrives_when_nothing_is_queued()
+    {
+        using InMemoryPair pair = await InMemoryPair.StartAsync(
+            host => host.Events.Topic("big", t => t.MaxMessageSize = 32 * 1024),
+            clientOptions: o => o.MaxQueuedReceivedEventBytes = 1024);
+        var received = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using IpcSubscription sub = await pair.Client.Events.SubscribeAsync("big", Str, (string s, IpcEventContext _) => received.TrySetResult(s.Length));
+
+        pair.Host.Events.Publish("big", new string('x', 20_000), Str);
+
+        Assert.Equal(20_000, await received.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(pair.ClientLog.Has(IpcEventIds.EventDropped));
+    }
+
+    [Fact]
+    public void Event_byte_budget_must_be_positive()
+    {
+        Assert.Throws<ArgumentException>(() => new IpcClientBuilder("x").UseInMemory(new InMemoryTransport()).Configure(o => o.MaxQueuedReceivedEventBytes = 0).Build());
+    }
+
+    [Fact]
     public async Task Topic_declaration_is_validated()
     {
         using InMemoryPair pair = await InMemoryPair.StartAsync(host => host.Events.Topic("news"));

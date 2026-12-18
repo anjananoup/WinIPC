@@ -91,6 +91,19 @@ public class IpcOptions
     public int MaxQueuedReceivedEvents { get; set; } = 1024;
 
     /// <summary>
+    /// The most bytes of received events waiting for, or being run by, local event handlers. Extra events are dropped and
+    /// logged, like events over <see cref="MaxQueuedReceivedEvents"/>. Default 16 MB. When nothing is queued, one event
+    /// is accepted whatever its size (up to <see cref="MaxMessageSize"/>), so a large event can't block a topic for good.
+    /// </summary>
+    /// <remarks>
+    /// Without a byte limit, a host (or a client publishing through it) that sends large events while handlers are slow
+    /// could make this process hold <see cref="MaxQueuedReceivedEvents"/> times <see cref="MaxMessageSize"/> bytes
+    /// (4 GB with the defaults). Raise it if your handlers are slow and your events large and you'd rather use memory
+    /// than drop events.
+    /// </remarks>
+    public long MaxQueuedReceivedEventBytes { get; set; } = 16L * 1024 * 1024;
+
+    /// <summary>
     /// When true, the message of an unexpected handler exception is sent to the caller.
     /// Default false, so internal details don't leak to other processes.
     /// </summary>
@@ -150,7 +163,7 @@ public class IpcOptions
             throw new ArgumentException("MaxChunksInFlight must be between 1 and 64, and MaxConcurrentIncomingStreams at least 1.");
         }
 
-        if (MaxConcurrentRequests < 1 || MaxQueuedCommands < 1 || MaxQueuedOutgoingFrames < 1 || MaxQueuedReceivedEvents < 1 || MaxBufferedInboundBytes < 1)
+        if (MaxConcurrentRequests < 1 || MaxQueuedCommands < 1 || MaxQueuedOutgoingFrames < 1 || MaxQueuedReceivedEvents < 1 || MaxQueuedReceivedEventBytes < 1 || MaxBufferedInboundBytes < 1)
         {
             throw new ArgumentException("Queue, buffer and concurrency limits must be at least 1.");
         }
