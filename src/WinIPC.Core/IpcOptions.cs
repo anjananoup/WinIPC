@@ -46,6 +46,11 @@ public class IpcOptions
     public int MaxQueuedOutgoingFrames { get; set; } = 1024;
 
     /// <summary>
+    /// The most received events waiting for local event handlers. Extra events are dropped and logged. Default 1024.
+    /// </summary>
+    public int MaxQueuedReceivedEvents { get; set; } = 1024;
+
+    /// <summary>
     /// When true, the message of an unexpected handler exception is sent to the caller.
     /// Default false, so internal details don't leak to other processes.
     /// </summary>
@@ -90,7 +95,7 @@ public class IpcOptions
             throw new ArgumentException("KeepAliveMissedLimit must be at least 2.");
         }
 
-        if (MaxConcurrentRequests < 1 || MaxQueuedCommands < 1 || MaxQueuedOutgoingFrames < 1)
+        if (MaxConcurrentRequests < 1 || MaxQueuedCommands < 1 || MaxQueuedOutgoingFrames < 1 || MaxQueuedReceivedEvents < 1)
         {
             throw new ArgumentException("Queue and concurrency limits must be at least 1.");
         }
@@ -117,6 +122,9 @@ public sealed class IpcHostOptions : IpcOptions
     /// </summary>
     public int MaxPendingHandshakes { get; set; } = 32;
 
+    /// <summary>The most topics one client may subscribe to. Default 256.</summary>
+    public int MaxSubscriptionsPerSession { get; set; } = 256;
+
     /// <summary>How long a secret from <c>IpcHost.PrepareChild</c> stays valid if the child never connects. Default 60 seconds.</summary>
     public TimeSpan ChildConnectTimeout { get; set; } = TimeSpan.FromSeconds(60);
 
@@ -129,6 +137,11 @@ public sealed class IpcHostOptions : IpcOptions
         if (MaxConnections < 1)
         {
             throw new ArgumentException("MaxConnections must be at least 1.");
+        }
+
+        if (MaxSubscriptionsPerSession < 1)
+        {
+            throw new ArgumentException("MaxSubscriptionsPerSession must be at least 1.");
         }
 
         if (MaxPendingHandshakes < 1)

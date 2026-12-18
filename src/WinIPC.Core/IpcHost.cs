@@ -34,6 +34,7 @@ public sealed class IpcHost : IDisposable
         _options = options;
         _logger = options.Logger;
         _options.FindChildLaunch = FindChildLaunch;
+        Events = new IpcHostEvents(options);
     }
 
     /// <summary>The endpoint name, for example the pipe name.</summary>
@@ -44,6 +45,9 @@ public sealed class IpcHost : IDisposable
 
     /// <summary>Command handlers for all sessions.</summary>
     public IpcCommandHandlers Commands { get; } = new IpcCommandHandlers();
+
+    /// <summary>Broadcast topics: declare them, publish, and handle events from clients.</summary>
+    public IpcHostEvents Events { get; }
 
     /// <summary>The sessions that are currently connected.</summary>
     public IReadOnlyCollection<IIpcSession> Sessions => _sessions.Values.Cast<IIpcSession>().ToList();
@@ -103,6 +107,7 @@ public sealed class IpcHost : IDisposable
         }
 
         await Task.WhenAll(_sessions.Values.Select(s => s.CloseAsync())).ConfigureAwait(false);
+        Events.Stop();
         _logger.Write(IpcLogLevel.Information, IpcEventIds.HostStopped, $"Host on '{Endpoint}' stopped.");
     }
 
@@ -118,6 +123,8 @@ public sealed class IpcHost : IDisposable
                 session.Abort();
             }
         }
+
+        Events.Stop();
 
         _stopping.Dispose();
     }
@@ -169,7 +176,7 @@ public sealed class IpcHost : IDisposable
         bool slotReserved = false;
         try
         {
-            var session = new IpcSession(connection, _options, Requests, Commands);
+            var session = new IpcSession(connection, _options, Requests, Commands, Events);
             string? rejectReason = null;
             if (Interlocked.Increment(ref _reservedSlots) > _options.MaxConnections)
             {
@@ -302,6 +309,8 @@ public sealed class IpcHost : IDisposable
         {
             Interlocked.Decrement(ref _reservedSlots);
         }
+
+        Events.RemoveSession(e.Session);
 
         Raise(PeerDisconnected, e);
     }

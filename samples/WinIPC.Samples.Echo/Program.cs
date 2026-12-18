@@ -53,6 +53,13 @@ async Task<IpcHost> RunHostAsync(IIpcTransport transport, bool waitForEnter)
     host.Commands.Handle("print", IpcSerializers.Utf8String,
         (string text, IpcCommandContext ctx) => Console.WriteLine($"[host] command from '{ctx.Session.PeerAppName}': {text}"));
 
+    // Clients may publish to "chat"; only the host publishes to "status", which new subscribers get right away.
+    host.Events.Topic("status", t => t.Sticky = true)
+        .Topic("chat", t => t.Publish = IpcTopicAccess.AnyPeer);
+    host.Events.Subscribe("chat", IpcSerializers.Utf8String,
+        (string text, IpcEventContext ctx) => Console.WriteLine($"[host] chat from {ctx.Sender}: {text}"));
+    host.Events.Publish("status", "ready", IpcSerializers.Utf8String);
+
     await host.StartAsync();
     Console.WriteLine($"[host] listening on '{Endpoint}'.");
     if (waitForEnter)
@@ -83,6 +90,16 @@ async Task RunClientAsync(IIpcTransport transport)
 
     IpcResult<string> missing = await client.Requests.SendAsync("nope", "x", IpcSerializers.Utf8String, IpcSerializers.Utf8String);
     Console.WriteLine($"[client] unknown action: {missing.Status}");
+
+    var status = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+    using (IpcSubscription sub = await client.Events.SubscribeAsync("status", IpcSerializers.Utf8String,
+        (string text, IpcEventContext ctx) => status.TrySetResult($"{text} (from {ctx.Sender})")))
+    {
+        Console.WriteLine($"[client] status event: {await status.Task.WaitAsync(TimeSpan.FromSeconds(5))}");
+    }
+
+    IpcResult published = await client.Events.PublishAsync("chat", "hello everyone", IpcSerializers.Utf8String, requireAck: true);
+    Console.WriteLine($"[client] chat published: {published.Status}");
 
     await client.DisconnectAsync();
 }

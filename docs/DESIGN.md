@@ -254,10 +254,23 @@ The primary connection sends frames in priority order: **Control > Request/Respo
 - Size limit, default **64 KB**. Larger data belongs in a Stream.
 
 ```csharp
-host.Events.Topic("status", publish: Permission.HostOnly, subscribe: Permission.AnyAllowedApp, sticky: true);
-await host.Events.PublishAsync("status", status, Ser.Status);
-using var sub = await client.Events.SubscribeAsync("status", Ser.Status, (msg, sender) => { });
+host.Events.Topic("status", t => t.Sticky = true);                       // host publishes, any client subscribes
+host.Events.Topic("chat", t => t.Publish = IpcTopicAccess.AnyPeer);      // clients may publish too
+host.Events.Publish("status", status, Ser.Status);
+using IpcSubscription sub = await client.Events.SubscribeAsync("status", Ser.Status, (msg, ctx) => { /* ctx.Sender */ });
+IpcResult r = await client.Events.PublishAsync("chat", "hi", Ser.Text, requireAck: true);
 ```
+
+**As implemented (Phase 4).**
+- **Topics are declared by the host** with `host.Events.Topic(name, configure)`. Clients can't create topics. An unknown topic and a forbidden one get the same `Denied` answer, so clients can't probe which topics exist; the host log says which it was.
+- **`IpcTopicOptions`**: `Publish` and `Subscribe` access (`HostOnly`, `AnyPeer`, or `Permission` with `PublishPermission` / `SubscribePermission`, checked with the grants from the allowed-app rules), `Sticky`, `MaxMessageSize` (64 KB), `SlowConsumer` (`DropOldest` default, `DropNewest`, `Disconnect`), `MaxQueuedEvents` per subscriber (256), and a per-client publish rate limit (token bucket, 100/s with a burst of 100; 0 turns it off). Settings are copied when the topic is declared.
+- **Sender stamp**: the host writes `IpcEventSender` (host or client, session ID, OS process ID, package family name, app name) in front of every event. A client can't forge it: clients may only send Publish frames; the host rejects Event frames from clients as a protocol violation.
+- **Fan-out never blocks**: each session has an event outbox (third priority in the write loop, after control and normal frames) with a limit per topic. Overflow applies the topic's policy; `Disconnect` closes the session with `IpcDisconnectReason.SlowConsumer`.
+- **Revocation**: subscribe access is checked again on every delivery, so `UpdatePeerValidator` / `UpdateAllowedApps` take effect on the next event. The host then drops the subscription and tells the client (an Unsubscribe frame from host to client).
+- **Client side**: several handlers for one topic share one host subscription (ref-counted; disposing the last `IpcSubscription` sends Unsubscribe). Subscribing while disconnected keeps the handler and subscribes on the next `ConnectAsync`; every reconnect re-subscribes all topics. Handlers run one at a time in arrival order (on `HandlerSynchronizationContext` if set); received events beyond `MaxQueuedReceivedEvents` (1024) are dropped and logged.
+- **Host-local handlers**: `host.Events.Subscribe(...)` sees events from the host and from clients; `ctx.Session` is the publishing client's session.
+- Limits: `IpcHostOptions.MaxSubscriptionsPerSession` (256). Log event IDs 8000–8003.
+- Frames: Subscribe (32, C→H, ack), SubscribeAck (33), Unsubscribe (34, either direction), Publish (35, C→H, optional ack), PublishAck (36), Event (37, H→C). Event payload: `[flags][sessionId:8][pid:4][pfnLen][pfn][appLen][app][body]`.
 
 ### 6.2 Request (async with a configurable timeout)
 - **Timeout priority:** per call > per action > global default (**30 s**). The library user sets all three.
@@ -480,7 +493,6 @@ Planned for later phases (shape may change):
 ```csharp
     .Security(SecurityPreset.PackagedApps("Contoso.Client_8wekyb3d8bbwe"))   // Phase 2-3
     .Audit(myAuditSink)                                                      // Phase 3
-host.Events.Topic("status", publish: Permission.HostOnly, subscribe: Permission.AnyAllowedApp);  // Phase 4
 host.Streams.OnFile("doc.upload", decide: ctx => ctx.Accept(), completed: f => { });             // Phase 5
 ```
 

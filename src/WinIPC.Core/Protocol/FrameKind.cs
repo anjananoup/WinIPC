@@ -22,7 +22,15 @@ internal enum FrameKind : byte
     Command = 24,
     CommandAck = 25,
 
-    // 32-47 reserved for Event, 48-63 reserved for Stream.
+    // 32-47: events.
+    Subscribe = 32,
+    SubscribeAck = 33,
+    Unsubscribe = 34,
+    Publish = 35,
+    PublishAck = 36,
+    Event = 37,
+
+    // 48-63 reserved for Stream.
 }
 
 internal static class FrameKindExtensions
@@ -31,7 +39,8 @@ internal static class FrameKindExtensions
     {
         FrameKind.Hello or FrameKind.HelloAck or FrameKind.Ping or FrameKind.Pong or FrameKind.Cancel
             or FrameKind.Goodbye or FrameKind.ProtocolError or FrameKind.HelloProof or FrameKind.HelloDone or FrameKind.Request or FrameKind.Response
-            or FrameKind.Command or FrameKind.CommandAck => true,
+            or FrameKind.Command or FrameKind.CommandAck
+            or FrameKind.Subscribe or FrameKind.SubscribeAck or FrameKind.Unsubscribe or FrameKind.Publish or FrameKind.PublishAck or FrameKind.Event => true,
         _ => false,
     };
 

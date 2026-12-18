@@ -65,4 +65,12 @@ public static class IpcEventIds
     public const int SecurityMismatch = 7006;
     /// <summary>The peer failed the handshake proof (wrong key or secret).</summary>
     public const int HandshakeProofFailed = 7007;
+    /// <summary>An event was dropped because a subscriber's queue was full.</summary>
+    public const int EventDropped = 8000;
+    /// <summary>A subscribe or publish was refused (unknown topic, missing permission, too large, rate limit).</summary>
+    public const int EventDenied = 8001;
+    /// <summary>An event handler threw an exception.</summary>
+    public const int EventHandlerFailed = 8002;
+    /// <summary>A subscriber was disconnected because it couldn't keep up.</summary>
+    public const int SlowConsumerDisconnected = 8003;
 }
