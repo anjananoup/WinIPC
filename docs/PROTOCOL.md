@@ -132,7 +132,7 @@ clientToHost = HMAC(sessionKey, "WinIPC/1 client to host")
 hostToClient = HMAC(sessionKey, "WinIPC/1 host to client")
 ```
 
-`modeSecret` is `K` in modes 2 and 3, the authenticator's session secret in mode 4, and empty in mode 1. Because `K` goes into the key, a party without it can't derive the session key even if it read every handshake byte. In mode 1 the key is only as secret as the pipe (see SECURITY.md §4).
+`modeSecret` is `K` in modes 2 and 3, the authenticator's session secret in mode 4, and empty in mode 1. Because `K` goes into the key, a party without it can't derive the session key even if it read every handshake byte. In mode 1 the key is only as secret as the pipe (see SECURITY.md §3, known limit 2).
 
 ## 5. Integrity
 

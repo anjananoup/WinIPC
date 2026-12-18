@@ -584,7 +584,7 @@ Every phase above is implemented and merged. How the exit criteria came out:
 | 4 | 100 clients × 10k events delivered with no leaks (`EventLoadTests`). The sustained rate is below the 10k events/s target: fan-out to 100 subscribers on a 4-CPU machine with HMAC reaches about 5k events/s (0.5 M deliveries/s) over named pipes and in memory, and 9.2k events/s without HMAC. Per-subscriber HMAC is the main cost, because each session has its own key. See BENCHMARKS.md |
 | 5 | A 10 GB transfer verified end to end at about 350 MB/s with a flat ~70 MB working set (`WinIPC.Benchmarks transfer --size 10GB`); resume and path traversal tests pass |
 | 6 | Zero trim and AOT warnings with the JSON adapter in the AOT sample |
-| 7 | Fuzzing in CI, benchmarks, protocol spec, threat model and review (5 findings fixed, see SECURITY.md §4) |
+| 7 | Fuzzing in CI, benchmarks, protocol spec, threat model and review (5 findings fixed, see SECURITY.md §5) |
 
 ### v2 (after 1.0)
 Action registry and implicit routing, activation, secure handle passing, broker mode, `PinnedHostKey` handshake, AES-GCM encryption, client process hardening, source generator, MessagePack adapter, metrics and tracing hooks, batch file transfer.

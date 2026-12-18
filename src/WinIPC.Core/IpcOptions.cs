@@ -5,6 +5,12 @@ using System.Threading;
 namespace WinIPC;
 
 /// <summary>Settings shared by hosts and clients.</summary>
+/// <remarks>
+/// The size, count and time limits here protect this process from a peer that was admitted but misbehaves. They can be
+/// raised or lowered, never removed. Raising one lets a single peer use more of this process's memory or threads;
+/// lowering one too far refuses legitimate traffic with <see cref="IpcStatus.Busy"/>. docs/SECURITY.md, "Choosing
+/// security settings", lists them with their defaults.
+/// </remarks>
 public class IpcOptions
 {
     /// <summary>An informational name sent to the peer during the handshake, for logs. Never used for security decisions.</summary>
@@ -15,8 +21,12 @@ public class IpcOptions
 
     /// <summary>
     /// The largest Request, Response or Command payload this side accepts, in bytes. Default 4 MB.
-    /// Each side announces its limit during the handshake and never sends more than the peer's limit.
+    /// Each side announces its limit during the handshake and never sends more than the peer's limit. 1 KB to 64 MB.
     /// </summary>
+    /// <remarks>
+    /// Raising it lets one message use more memory; <see cref="MaxBufferedInboundBytes"/> still caps the total per
+    /// session. For large data, use a stream instead of raising this.
+    /// </remarks>
     public int MaxMessageSize { get; set; } = 4 * 1024 * 1024;
 
     /// <summary>How long a request waits for its response when no per-call or per-action timeout is set. Default 30 seconds.</summary>
@@ -25,7 +35,10 @@ public class IpcOptions
     /// <summary>Default timeouts per action for outgoing requests. A per-call timeout takes priority.</summary>
     public IDictionary<string, TimeSpan> ActionTimeouts { get; } = new Dictionary<string, TimeSpan>(StringComparer.Ordinal);
 
-    /// <summary>How long the handshake may take. Default 5 seconds.</summary>
+    /// <summary>
+    /// How long the handshake may take. Default 5 seconds. A longer timeout lets silent connections hold a handshake slot
+    /// (<c>IpcHostOptions.MaxPendingHandshakes</c>) for longer.
+    /// </summary>
     public TimeSpan HandshakeTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
@@ -36,7 +49,10 @@ public class IpcOptions
     /// <summary>The session closes when nothing arrives for this many keep-alive intervals. Default 3.</summary>
     public int KeepAliveMissedLimit { get; set; } = 3;
 
-    /// <summary>The most incoming requests handled at the same time per session. Extra requests get <see cref="IpcStatus.Busy"/>. Default 64.</summary>
+    /// <summary>
+    /// The most incoming requests handled at the same time per session. Extra requests get <see cref="IpcStatus.Busy"/>.
+    /// Default 64. Each running request can hold a thread-pool thread if its handler blocks, so raise it with care.
+    /// </summary>
     public int MaxConcurrentRequests { get; set; } = 64;
 
     /// <summary>The most received commands waiting to be handled per session. Extra commands are dropped (and acknowledged as <see cref="IpcStatus.Busy"/>). Default 1024.</summary>
@@ -48,6 +64,10 @@ public class IpcOptions
     /// so one peer can't make this process buffer gigabytes (1024 queued commands of 4 MB each would be 4 GB). Default 64 MB.
     /// Never less than <see cref="MaxMessageSize"/>, so one message of the largest size is always accepted.
     /// </summary>
+    /// <remarks>
+    /// This is per session; a host's worst case is this value times <c>IpcHostOptions.MaxConnections</c>. Lower one or
+    /// the other on memory-constrained hosts that admit many clients.
+    /// </remarks>
     public long MaxBufferedInboundBytes { get; set; } = 64L * 1024 * 1024;
 
     /// <summary>The most outgoing frames waiting to be written per session before senders wait. Default 1024.</summary>
@@ -74,6 +94,11 @@ public class IpcOptions
     /// When true, the message of an unexpected handler exception is sent to the caller.
     /// Default false, so internal details don't leak to other processes.
     /// </summary>
+    /// <remarks>
+    /// <b>Risks:</b> exception messages can contain paths, user names, SQL or other internals. Turn it on only for
+    /// development, or when every admitted peer is as trusted as this process. The stack trace is never sent, and the
+    /// message of an <see cref="IpcHandlerException"/> your handler throws on purpose is always sent.
+    /// </remarks>
     public bool IncludeExceptionDetails { get; set; }
 
     /// <summary>
@@ -147,7 +172,10 @@ public class IpcOptions
 /// <summary>Settings for a host.</summary>
 public sealed class IpcHostOptions : IpcOptions
 {
-    /// <summary>The most sessions at the same time. Extra clients are rejected during the handshake. Default 256.</summary>
+    /// <summary>
+    /// The most sessions at the same time. Extra clients are rejected during the handshake. Default 256. An admitted
+    /// peer can open many sessions; peer rules decide who may, this limit caps how many.
+    /// </summary>
     public int MaxConnections { get; set; } = 256;
 
     /// <summary>

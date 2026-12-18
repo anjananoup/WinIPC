@@ -15,6 +15,21 @@ namespace WinIPC;
 /// IpcAppRule.Executable(@"C:\Program Files\Contoso\tool.exe").SignedBy("AB12...").SameUser();
 /// </code>
 /// </example>
+/// <remarks>
+/// <para>How strongly each way of identifying an app holds, from strongest:</para>
+/// <list type="bullet">
+/// <item><see cref="Package"/>: the package identity comes from the process token, and the publisher ID is a hash of
+/// the signing certificate's subject, which Windows checks when it installs the package. Strong.</item>
+/// <item><see cref="Publisher"/> or <see cref="SignedBy"/>: a trusted Authenticode signature from your certificate.
+/// Strong, but every program you sign with it matches, including old versions with known bugs.</item>
+/// <item><see cref="WithSha256"/>: exactly one build of the executable. Strong, but every update needs a new rule.</item>
+/// <item><see cref="Executable"/> alone: only as strong as the folder's permissions. A path under
+/// <c>%ProgramFiles%</c> needs admin rights to change; a path under the user's profile doesn't.</item>
+/// <item><see cref="AnyProcess"/> with <see cref="SameUser"/> or <see cref="SameSession"/>: every program of that user.</item>
+/// </list>
+/// <para>Identity is read from the OS for the connected process, never from anything the peer sends. Same-user code
+/// can still inject into an allowed process (docs/SECURITY.md, known limit 1).</para>
+/// </remarks>
 public sealed class IpcAppRule
 {
     private readonly List<Condition> _conditions;
@@ -65,10 +80,16 @@ public sealed class IpcAppRule
     /// <summary>Matches any executable with a trusted Authenticode signature from this certificate (SHA-1 or SHA-256 thumbprint).</summary>
     public static IpcAppRule Publisher(string thumbprint) => New($"publisher {thumbprint}").SignedBy(thumbprint);
 
-    /// <summary>Matches any process. Use it with conditions such as <see cref="SameUser"/> or <see cref="User"/>.</summary>
+    /// <summary>
+    /// Matches any process. Use it with conditions such as <see cref="SameUser"/> or <see cref="User"/>.
+    /// <b>Risk:</b> on its own it admits every process that can open the pipe.
+    /// </summary>
     public static IpcAppRule AnyProcess() => New("any process");
 
-    /// <summary>A rule decided by your own code. Return true to match.</summary>
+    /// <summary>
+    /// A rule decided by your own code. Return true to match. Runs during the handshake on a thread-pool thread; an
+    /// exception counts as a mismatch. Decide only on <see cref="IpcPeerCheck"/> fields, which come from the OS.
+    /// </summary>
     public static IpcAppRule Custom(string name, Func<IpcPeerCheck, bool> predicate)
     {
         RequireText(name, nameof(name));
@@ -128,7 +149,10 @@ public sealed class IpcAppRule
         return With(description, predicate ?? throw new ArgumentNullException(nameof(predicate)));
     }
 
-    /// <summary>Grants these permissions to peers this rule admits, instead of every permission.</summary>
+    /// <summary>
+    /// Grants these permissions to peers this rule admits, instead of every permission. <b>Recommended</b>: without it
+    /// the rule grants <c>"*"</c>, which passes every <c>RequirePermission</c> check.
+    /// </summary>
     public IpcAppRule Grant(params string[] permissions)
     {
         if (permissions is null || permissions.Length == 0 || permissions.Any(string.IsNullOrWhiteSpace))

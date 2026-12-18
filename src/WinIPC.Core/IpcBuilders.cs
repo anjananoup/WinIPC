@@ -45,7 +45,14 @@ public sealed class IpcHostBuilder
         return this;
     }
 
-    /// <summary>Admits only clients that match at least one of these rules. See <see cref="IpcAppRules"/>.</summary>
+    /// <summary>
+    /// Admits only clients that match at least one of these rules. See <see cref="IpcAppRules"/>, and
+    /// <see cref="IpcAppRule"/> for how strongly each kind of rule identifies an app.
+    /// </summary>
+    /// <remarks>
+    /// <b>Recommended</b> for every production host: without rules, any process the pipe access admits is accepted with
+    /// every permission. Rules can be replaced while the host runs with <c>IpcHost.UpdateAllowedApps</c>.
+    /// </remarks>
     public IpcHostBuilder AllowApps(Action<IpcAppRules> configure)
     {
         Options.Security.AllowedApps(configure);
@@ -126,6 +133,15 @@ public sealed class IpcClientBuilder
     }
 
     /// <summary>Connects only to a host that matches at least one of these rules (checked before anything is sent).</summary>
+    /// <remarks>
+    /// <para><b>Behaviour:</b> the client reads the server process's identity from the OS when it opens the pipe and
+    /// checks it before sending its Hello, so a process that took the pipe name first gets nothing.</para>
+    /// <para><b>Risks without it:</b> the client talks to whichever process serves the name. A same-user process that
+    /// starts before the real host can receive requests and send forged responses and events.</para>
+    /// <para><b>Recommended</b> whenever requests carry private data or responses are acted on, for example
+    /// <c>r.Publisher(thumbprint)</c> or <c>r.Executable(path).SignedBy(thumbprint)</c>; for a service host,
+    /// <c>r.AnyProcess().User("S-1-5-18")</c> (LocalSystem).</para>
+    /// </remarks>
     public IpcClientBuilder TrustHosts(Action<IpcAppRules> configure)
     {
         Options.Security.AllowedApps(configure);

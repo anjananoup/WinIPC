@@ -8,16 +8,25 @@ public enum IpcOverwritePolicy
 {
     /// <summary>Refuse the transfer (before any data arrives, and again when renaming into place).</summary>
     Fail = 0,
-    /// <summary>Replace the existing file.</summary>
+    /// <summary>Replace the existing file. <b>Risk:</b> a peer can overwrite earlier files in the folder by sending the same name.</summary>
     Overwrite = 1,
     /// <summary>Pick a free name: "report (1).pdf", "report (2).pdf", ...</summary>
     AutoRename = 2,
 }
 
 /// <summary>Limits and defaults for files received on one action.</summary>
+/// <remarks>
+/// The sender's suggested file name is always sanitized (no folders, no device names). A path your code passes to
+/// <c>Accept(path)</c> is used as given, so never build it from the sender's data without checking it.
+/// <b>Recommendation:</b> a dedicated folder that only this process's user can write, a <see cref="MaxFileSize"/> that
+/// fits your use, and <see cref="IpcOverwritePolicy.AutoRename"/> or <see cref="IpcOverwritePolicy.Fail"/>.
+/// </remarks>
 public sealed class IpcFileReceiveOptions
 {
-    /// <summary>Where <see cref="IpcFileOffer{T}.Accept()"/> puts files. Default: %TEMP%\WinIPC\Received.</summary>
+    /// <summary>
+    /// Where <see cref="IpcFileOffer{T}.Accept()"/> puts files. Default: %TEMP%\WinIPC\Received. Every process of the
+    /// user can read and change files there, so move a file somewhere safer before you trust its contents.
+    /// </summary>
     public string DefaultFolder { get; set; } = Path.Combine(Path.GetTempPath(), "WinIPC", "Received");
 
     /// <summary>The largest file accepted, in bytes. Default 1 GB.</summary>
