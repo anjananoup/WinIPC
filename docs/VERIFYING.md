@@ -73,7 +73,7 @@ Four things have to match:
 - **The .NET SDK version.** The compiler version is recorded in the symbols. The release run writes the version it used to `SDK-VERSION.txt` in the artifact. Install that SDK, or pin it with a `global.json`.
 - **The repository URL.** Source Link embeds the `origin` remote, so clone from `https://github.com/anjananoup/WinIPC.git` (or `git remote set-url origin` to it).
 - **A clean build.** Start from a fresh clone, or run `git clean -fdx` first, so no file from an earlier build is reused.
-- **Windows.** Packages are built on Windows. A Linux build compiles the same code, but the files MSBuild generates (assembly attributes, global usings) get Windows line endings on Windows, and they are part of the embedded symbols, so the DLL bytes differ.
+- **Windows.** Packages are built on Windows. A Linux build with the same SDK compiles the same code, but its DLLs aren't byte-identical: the embedded symbols record details that differ by OS (for example the line endings of the files MSBuild generates), so CI only compares Windows builds.
 
 The checkout folder, your user name and your git settings don't matter. `.gitattributes` checks every source file out with LF line endings whatever `core.autocrlf` says, and `ContinuousIntegrationBuild` replaces local paths with `/_/`. The **Rebuild in another folder gives the same DLLs** job in CI proves this on every change. It checks the same commit out into a second folder on a fresh Windows runner, packs it, and compares the result with the main Windows job's packages.
 
