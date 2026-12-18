@@ -120,7 +120,7 @@ public class AbuseTests
     }
 
     /// <summary>Wraps a transport so that the host's writes can be made to hang, like a peer that stopped reading.</summary>
-    private sealed class StallingTransport : IIpcTransport
+    internal sealed class StallingTransport : IIpcTransport
     {
         public StallingTransport(InMemoryTransport inner)
         {

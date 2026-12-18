@@ -19,6 +19,8 @@ public enum IpcDisconnectReason
     AccessRevoked,
     /// <summary>The peer's process exited but frames kept arriving on its connection, so the connection was closed.</summary>
     PeerProcessExited,
+    /// <summary>The peer didn't read events fast enough on a topic whose policy is to disconnect slow consumers.</summary>
+    SlowConsumer,
 }
 
 /// <summary>Data for the event raised when a session ends.</summary>

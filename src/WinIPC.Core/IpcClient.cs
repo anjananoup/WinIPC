@@ -26,6 +26,7 @@ public sealed class IpcClient : IDisposable
         _logger = options.Logger;
         Requests = new IpcClientRequests(this);
         Commands = new IpcClientCommands(this);
+        Events = new IpcClientEvents(this, options);
     }
 
     /// <summary>The endpoint name, for example the pipe name.</summary>
@@ -36,6 +37,9 @@ public sealed class IpcClient : IDisposable
 
     /// <summary>Sends commands to the host, and holds handlers for commands the host sends.</summary>
     public IpcClientCommands Commands { get; }
+
+    /// <summary>Subscribes to the host's topics and publishes events.</summary>
+    public IpcClientEvents Events { get; }
 
     /// <summary>The current session, or null when not connected.</summary>
     public IIpcSession? Session => Volatile.Read(ref _session);
@@ -60,7 +64,7 @@ public sealed class IpcClient : IDisposable
             }
 
             IIpcConnection connection = await _transport.ConnectAsync(Endpoint, _options.ConnectTimeout, cancellationToken).ConfigureAwait(false);
-            var session = new IpcSession(connection, _options, Requests, Commands);
+            var session = new IpcSession(connection, _options, Requests, Commands, Events);
             try
             {
                 await session.ClientHandshakeAsync(cancellationToken).ConfigureAwait(false);
@@ -75,6 +79,7 @@ public sealed class IpcClient : IDisposable
             Volatile.Write(ref _session, session);
             session.Start();
             _logger.Write(IpcLogLevel.Information, IpcEventIds.ClientConnected, $"Connected to '{Endpoint}' ({session.Peer}, '{session.PeerAppName}').");
+            await Events.ResubscribeAsync().ConfigureAwait(false);
         }
         finally
         {
@@ -89,6 +94,7 @@ public sealed class IpcClient : IDisposable
     public void Dispose()
     {
         Interlocked.Exchange(ref _session, null)?.Abort();
+        Events.Stop();
         _connectLock.Dispose();
     }
 
@@ -96,6 +102,7 @@ public sealed class IpcClient : IDisposable
 
     private void OnSessionDisconnected(object? sender, IpcDisconnectedEventArgs e)
     {
+        Events.Reset(e.Session);
         EventHandler<IpcDisconnectedEventArgs>? handler = Disconnected;
         if (handler is null)
         {

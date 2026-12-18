@@ -5,6 +5,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
+using WinIPC.Events;
 using WinIPC.Internal;
 using WinIPC.Protocol;
 
@@ -30,6 +31,8 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     private readonly IIpcLogger _logger;
     private readonly IpcRequestHandlers _requestHandlers;
     private readonly IpcCommandHandlers _commandHandlers;
+    private readonly IIpcEventEndpoint? _events;
+    private readonly EventOutbox _eventOutbox = new();
     private readonly Channel<OutgoingFrame> _controlQueue;
     private readonly Channel<OutgoingFrame> _normalQueue;
     private readonly Channel<QueuedCommand> _commandQueue;
@@ -56,8 +59,9 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     private int _closed;
     private int _started;
 
-    public IpcSession(IIpcConnection connection, IpcOptions options, IpcRequestHandlers requestHandlers, IpcCommandHandlers commandHandlers)
+    public IpcSession(IIpcConnection connection, IpcOptions options, IpcRequestHandlers requestHandlers, IpcCommandHandlers commandHandlers, IIpcEventEndpoint? events = null)
     {
+        _events = events;
         _connection = connection;
         _stream = connection.Stream;
         _options = options;
@@ -104,6 +108,9 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         IpcPeerDecision? decision = Volatile.Read(ref _decision);
         return decision is null || decision.Grants(permission);
     }
+
+    /// <summary>The largest message body the peer accepts.</summary>
+    internal int PeerMaxMessageSize => _peerMaxMessageSize;
 
     public IIpcRequestSender Requests => this;
 
@@ -535,6 +542,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         _controlQueue.Writer.TryComplete();
         _normalQueue.Writer.TryComplete();
         _commandQueue.Writer.TryComplete();
+        _eventOutbox.Close();
 
         try
         {
@@ -673,8 +681,32 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                 DispatchRequest(frame);
                 return null;
 
+            case FrameKind.Subscribe:
+                RequireAction(frame);
+                RequireCorrelationId(frame);
+                RequireEvents(frame, host: true).OnSubscribe(this, frame);
+                return null;
+
+            case FrameKind.Unsubscribe:
+                RequireAction(frame);
+                RequireEvents(frame, host: null).OnUnsubscribe(this, frame);
+                return null;
+
+            case FrameKind.Publish:
+                RequireAction(frame);
+                RequireCorrelationId(frame);
+                RequireEvents(frame, host: true).OnPublish(this, frame);
+                return null;
+
+            case FrameKind.Event:
+                RequireAction(frame);
+                RequireEvents(frame, host: false).OnEvent(this, frame);
+                return null;
+
             case FrameKind.Response:
             case FrameKind.CommandAck:
+            case FrameKind.SubscribeAck:
+            case FrameKind.PublishAck:
                 RequireCorrelationId(frame);
                 if (_pending.TryRemove(frame.CorrelationId, out TaskCompletionSource<Frame>? waiter))
                 {
@@ -722,7 +754,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                 {
                     Interlocked.Decrement(ref _controlPending);
                 }
-                else if (!_normalQueue.Reader.TryRead(out frame))
+                else if (!_normalQueue.Reader.TryRead(out frame) && !_eventOutbox.TryDequeue(out frame))
                 {
                     continue;
                 }
@@ -982,7 +1014,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         }
     }
 
-    private void SendResult(FrameKind kind, long correlationId, byte[] payload)
+    internal void SendResult(FrameKind kind, long correlationId, byte[] payload)
         => EnqueueControl(new OutgoingFrame(kind, correlationId, payload));
 
     /// <summary>Queues a control frame. Closes the session if the peer has stopped reading and the queue is full.</summary>
@@ -1103,29 +1135,132 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         if (requireAck)
         {
             TimeSpan timeout = _options.ActionTimeouts.TryGetValue(action, out TimeSpan perAction) ? perAction : _options.DefaultRequestTimeout;
-            Exchange exchange = await SendAndWaitAsync(FrameKind.Command, FrameFlags.AckRequired, actionBytes, payload, timeout, cancellationToken).ConfigureAwait(false);
-            if (exchange.Response is null)
-            {
-                return new IpcResult(exchange.Status, IpcErrorCodes.None, exchange.Message);
-            }
-
-            if (!TryDecodeResult(exchange.Response, out DecodedResult result))
-            {
-                return new IpcResult(IpcStatus.Disconnected, IpcErrorCodes.None, "The peer sent an invalid acknowledgement and the session was closed.");
-            }
-
-            return new IpcResult(result.Status, result.ErrorCode, result.Message);
+            return await SendAckedAsync(FrameKind.Command, actionBytes, payload, timeout, cancellationToken).ConfigureAwait(false);
         }
 
+        return await SendUnackedAsync(FrameKind.Command, actionBytes, payload, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Sends a frame with the AckRequired flag and waits for its result.</summary>
+    private async Task<IpcResult> SendAckedAsync(FrameKind kind, byte[] actionBytes, byte[] payload, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        Exchange exchange = await SendAndWaitAsync(kind, FrameFlags.AckRequired, actionBytes, payload, timeout, cancellationToken).ConfigureAwait(false);
+        if (exchange.Response is null)
+        {
+            return new IpcResult(exchange.Status, IpcErrorCodes.None, exchange.Message);
+        }
+
+        if (!TryDecodeResult(exchange.Response, out DecodedResult result))
+        {
+            return new IpcResult(IpcStatus.Disconnected, IpcErrorCodes.None, "The peer sent an invalid acknowledgement and the session was closed.");
+        }
+
+        return new IpcResult(result.Status, result.ErrorCode, result.Message);
+    }
+
+    /// <summary>Sends a frame and completes once it is written.</summary>
+    private async Task<IpcResult> SendUnackedAsync(FrameKind kind, byte[] actionBytes, byte[] payload, CancellationToken cancellationToken)
+    {
         long id = Interlocked.Increment(ref _nextCorrelationId);
-        var frame = new OutgoingFrame(FrameKind.Command, id, payload, actionBytes, trackWrite: true);
+        var frame = new OutgoingFrame(kind, id, payload, actionBytes, trackWrite: true);
         if (!await EnqueueAsync(frame, cancellationToken).ConfigureAwait(false))
         {
             return new IpcResult(IpcStatus.Disconnected, IpcErrorCodes.None, "The session is closed.");
         }
 
         bool written = await frame.Written!.Task.WaitWithCancellationAsync(cancellationToken).ConfigureAwait(false);
-        return written ? IpcResult.Success : new IpcResult(IpcStatus.Disconnected, IpcErrorCodes.None, "The session closed before the command was sent.");
+        return written ? IpcResult.Success : new IpcResult(IpcStatus.Disconnected, IpcErrorCodes.None, "The session closed before the message was sent.");
+    }
+
+    // ---------------------------------------------------------------- events
+
+    /// <summary>Client side: asks the host to send events on a topic. Waits for the host's answer.</summary>
+    internal Task<IpcResult> SubscribeRemoteAsync(string topic, CancellationToken cancellationToken)
+    {
+        if (!IsConnected)
+        {
+            return Task.FromResult(new IpcResult(IpcStatus.Disconnected, IpcErrorCodes.None, "The session is closed."));
+        }
+
+        return SendAckedAsync(FrameKind.Subscribe, FrameCodec.EncodeAction(topic), Array.Empty<byte>(), _options.DefaultRequestTimeout, cancellationToken);
+    }
+
+    /// <summary>
+    /// Client side: tells the host to stop sending events on a topic. Goes through the control queue, so it is written
+    /// before any Subscribe queued after it.
+    /// </summary>
+    internal void UnsubscribeRemote(string topic)
+    {
+        if (IsConnected)
+        {
+            EnqueueControl(new OutgoingFrame(FrameKind.Unsubscribe, 0, null, FrameCodec.EncodeAction(topic)));
+        }
+    }
+
+    /// <summary>Client side: publishes an event through the host.</summary>
+    internal async Task<IpcResult> PublishRemoteAsync(string topic, byte[] body, bool requireAck, CancellationToken cancellationToken)
+    {
+        byte[] actionBytes = FrameCodec.EncodeAction(topic);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!IsConnected)
+        {
+            return new IpcResult(IpcStatus.Disconnected, IpcErrorCodes.None, "The session is closed.");
+        }
+
+        EnsureSendable(body.Length);
+        return requireAck
+            ? await SendAckedAsync(FrameKind.Publish, actionBytes, body, _options.DefaultRequestTimeout, cancellationToken).ConfigureAwait(false)
+            : await SendUnackedAsync(FrameKind.Publish, actionBytes, body, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Host side: queues an event for this peer, applying the topic's limit and slow-consumer policy. Never blocks.
+    /// Returns false when the event was dropped or the session is closed.
+    /// </summary>
+    internal bool EnqueueEvent(string topic, byte[] actionBytes, byte[] payload, int limit, IpcSlowConsumerPolicy policy)
+    {
+        if (Volatile.Read(ref _closed) == 1)
+        {
+            return false;
+        }
+
+        EventEnqueueResult result = _eventOutbox.Enqueue(topic, new OutgoingFrame(FrameKind.Event, 0, payload, actionBytes), limit, policy);
+        switch (result)
+        {
+            case EventEnqueueResult.Queued:
+                _writeSignal.Release();
+                return true;
+            case EventEnqueueResult.QueuedDroppedOldest:
+                _writeSignal.Release();
+                _logger.Write(IpcLogLevel.Debug, IpcEventIds.EventDropped, $"Dropped the oldest queued event on '{topic}' for {Peer}: it isn't keeping up.");
+                return true;
+            case EventEnqueueResult.DroppedNewest:
+                _logger.Write(IpcLogLevel.Debug, IpcEventIds.EventDropped, $"Dropped an event on '{topic}' for {Peer}: {limit} events already queued.");
+                return false;
+            case EventEnqueueResult.Overflow:
+                // Stop queuing now, but close on the thread pool: the caller holds the topic's lock, and closing runs
+                // the app's Disconnected handlers.
+                _eventOutbox.Close();
+                _logger.Write(IpcLogLevel.Warning, IpcEventIds.SlowConsumerDisconnected, $"Closing session {Id} with {Peer}: more than {limit} events queued on '{topic}'.");
+                ThreadPool.QueueUserWorkItem(static state => ((IpcSession)state!).Close(IpcDisconnectReason.SlowConsumer, null), this);
+                return false;
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>Host side: tells the client the host ended its subscription (its access was revoked).</summary>
+    internal void NotifyUnsubscribed(byte[] actionBytes) => EnqueueControl(new OutgoingFrame(FrameKind.Unsubscribe, 0, null, actionBytes));
+
+    /// <summary>The event endpoint, if this side accepts the frame. <paramref name="host"/> null: either side.</summary>
+    private IIpcEventEndpoint RequireEvents(Frame frame, bool? host)
+    {
+        if (_events is null || (host is bool h && _events.IsHost != h))
+        {
+            throw new IpcProtocolViolationException($"Unexpected {frame.Kind} frame after the handshake.");
+        }
+
+        return _events;
     }
 
     private async Task<Exchange> SendAndWaitAsync(FrameKind kind, FrameFlags flags, byte[] action, byte[] payload, TimeSpan timeout, CancellationToken cancellationToken)

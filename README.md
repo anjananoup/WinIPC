@@ -12,8 +12,8 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the full design.
 
 ## Status
 
-Alpha. **Phases 1–3 are done**: framing, sessions, Request and Command, keep-alive, logging, the in-memory transport, the named pipe transport with baseline protections, pipe permissions (`PipeAccess`), OS-verified peer identity (`PeerIdentity`), allowed-app rules, trusted hosts, per-action permissions, handshake modes (OS identity, pre-shared key, parent-child, custom), per-frame HMAC and security presets.
-Events (Phase 4) and Streams (Phase 5) come next (see the roadmap in the design doc).
+Alpha. **Phases 1–4 are done**: framing, sessions, Request and Command, keep-alive, logging, the in-memory transport, the named pipe transport with baseline protections, pipe permissions (`PipeAccess`), OS-verified peer identity (`PeerIdentity`), allowed-app rules, trusted hosts, per-action permissions, handshake modes (OS identity, pre-shared key, parent-child, custom), per-frame HMAC, security presets and broadcast events (topics with per-topic access, sticky values, slow-consumer policies and rate limits).
+Streams (Phase 5) come next (see the roadmap in the design doc).
 
 | Package | Contents |
 |---|---|
