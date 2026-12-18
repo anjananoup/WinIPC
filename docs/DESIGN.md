@@ -108,7 +108,7 @@ Hosts and clients each pass their own security settings. The library provides th
 |---|---|---|
 | **PipeAccess**: who may open the pipe (enforced by Windows) | `NamedPipeDefault` (OS default permissions), `CurrentUser()`, `CurrentSession()` (logon SID), `Users(sids…)` (service hosts), `Sddl("…")`; modifiers `.AllowPackages(pfns…)` and `.MinimumIntegrity(level)` | `NamedPipeDefault` |
 | **PeerValidation**: which apps are accepted after connecting | `None`, `AllowedApps(rules…)` (§5.2), `Custom(IPeerValidator)` | `None` |
-| **MessageIntegrity**: checks on every frame | `None`, `Hmac` (HMAC-SHA256 plus sequence numbers), `AesGcm` (AES-GCM tags, net8.0 only), `Auto` (AES-GCM if both sides support it, else HMAC); payload encryption is v2 | `Auto` |
+| **MessageIntegrity**: checks on every frame | `None`, `Hmac` (HMAC-SHA256 plus sequence numbers), `AesGcm` (AES-GCM tags: net8.0, or Windows CNG on .NET Framework), `Auto` (AES-GCM if both sides support it, else HMAC); payload encryption is v2 | `Auto` |
 | **Handshake**: how the peer proves itself | `OsIdentity`, `ParentChild`, `PinnedHostKey`, `PreSharedKey`, `Custom(IHandshakeAuthenticator)` | `OsIdentity` |
 
 Presets combine these for common situations:

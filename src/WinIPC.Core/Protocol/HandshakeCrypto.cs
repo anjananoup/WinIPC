@@ -131,12 +131,30 @@ internal abstract class FrameMac : IDisposable
 #if NET
             case IpcMessageIntegrity.AesGcm when GcmFrameMac.IsSupported:
                 return new GcmFrameMac(HandshakeCrypto.GcmKey(sendKey), HandshakeCrypto.GcmKey(receiveKey));
+#else
+            case IpcMessageIntegrity.AesGcm when PlatformAesGcm is { } platform:
+                return platform(HandshakeCrypto.GcmKey(sendKey), HandshakeCrypto.GcmKey(receiveKey));
 #endif
             default:
                 throw new ArgumentException($"Message integrity {integrity} is not available here.", nameof(integrity));
         }
     }
 
+#if !NET
+    private static Func<byte[], byte[], FrameMac>? _platformAesGcm;
+
+    /// <summary>
+    /// The netstandard2.0 build has no AES-GCM of its own. WinIPC.Windows sets this, when its named-pipe transport is
+    /// created, to a factory for AES-GCM frame tags through Windows CNG; it takes the send and receive keys. Set once,
+    /// before any handshake that should offer AES-GCM.
+    /// </summary>
+    internal static Func<byte[], byte[], FrameMac>? PlatformAesGcm
+    {
+        get => System.Threading.Volatile.Read(ref _platformAesGcm);
+        set => System.Threading.Volatile.Write(ref _platformAesGcm, value);
+    }
+
+#endif
     /// <summary>True when this build and machine can use <see cref="IpcMessageIntegrity.AesGcm"/>.</summary>
     public static bool AesGcmSupported
     {
@@ -145,7 +163,7 @@ internal abstract class FrameMac : IDisposable
 #if NET
             return GcmFrameMac.IsSupported;
 #else
-            return false;
+            return PlatformAesGcm is not null;
 #endif
         }
     }
@@ -292,7 +310,6 @@ internal sealed class HmacFrameMac : FrameMac
     }
 }
 
-#if NET
 /// <summary>
 /// AES-256-GCM used as a MAC (the tag is GMAC over the frame), with the frame's sequence number as the nonce. Runs at
 /// memory speed on CPUs with AES instructions, about 15 times faster than HMAC-SHA256. The frame is split in two:
@@ -300,12 +317,93 @@ internal sealed class HmacFrameMac : FrameMac
 /// of the payload is the associated data; the tag covers both. A nonce is never reused under a key: each session and
 /// stream connection has its own keys, and the sender's sequence number only grows.
 /// </summary>
-internal sealed class GcmFrameMac : FrameMac
+/// <remarks>
+/// This class splits frames and builds nonces; a subclass supplies the AES-GCM primitive: <c>GcmFrameMac</c>
+/// (.NET 8's <c>AesGcm</c>) or, for the netstandard2.0 build on Windows, the CNG one in WinIPC.Windows. Both must give
+/// the same tag for the same input, so peers on different builds interoperate.
+/// </remarks>
+internal abstract class GcmFrameMacBase : FrameMac
 {
-    // Header, the longest action and one payload byte.
-    private const int MaxHeadLength = FrameCodec.HeaderSize + FrameCodec.MaxActionLength + 1;
-    private const int NonceSize = 12;
+    /// <summary>Header, the longest action and one payload byte.</summary>
+    protected const int MaxHeadLength = FrameCodec.HeaderSize + FrameCodec.MaxActionLength + 1;
 
+    /// <summary>The nonce's size in bytes.</summary>
+    protected const int NonceSize = 12;
+
+    public sealed override bool Incremental => false;
+
+    public sealed override IpcMessageIntegrity Integrity => IpcMessageIntegrity.AesGcm;
+
+    public sealed override void Sign(byte[] buffer, int offset, int length)
+    {
+        int headLength = HeadLength(buffer.AsSpan(offset, FrameCodec.HeaderSize), length - FrameCodec.HeaderSize);
+        Span<byte> frame = buffer.AsSpan(offset, length);
+        SignParts(frame.Slice(0, headLength), frame.Slice(headLength), buffer.AsSpan(offset + length, TagSize));
+    }
+
+    public sealed override void SignParts(ReadOnlySpan<byte> head, ReadOnlySpan<byte> rest, Span<byte> tag)
+    {
+        Span<byte> nonce = stackalloc byte[NonceSize];
+        Nonce(head, nonce);
+        ComputeTag(send: true, nonce, head, rest, tag);
+    }
+
+    public sealed override bool VerifyContiguous(byte[] buffer, int offset, int length)
+    {
+        int headLength = HeadLength(buffer.AsSpan(offset, FrameCodec.HeaderSize), length - FrameCodec.HeaderSize);
+        ReadOnlySpan<byte> frame = buffer.AsSpan(offset, length);
+        ReadOnlySpan<byte> head = frame.Slice(0, headLength);
+        Span<byte> nonce = stackalloc byte[NonceSize];
+        Nonce(head, nonce);
+        Span<byte> expected = stackalloc byte[TagSize];
+        ComputeTag(send: false, nonce, head, frame.Slice(headLength), expected);
+        return TagsEqual(expected, buffer.AsSpan(offset + length, TagSize));
+    }
+
+    public sealed override bool Verify(byte[] header, byte[] action, byte[] payload, int payloadLength, ReadOnlySpan<byte> tag)
+    {
+        Span<byte> head = stackalloc byte[MaxHeadLength];
+        int first = payloadLength > 0 ? 1 : 0;
+        int headLength = FrameCodec.HeaderSize + action.Length + first;
+        header.AsSpan(0, FrameCodec.HeaderSize).CopyTo(head);
+        action.AsSpan().CopyTo(head.Slice(FrameCodec.HeaderSize));
+        if (first == 1)
+        {
+            head[FrameCodec.HeaderSize + action.Length] = payload[0];
+        }
+
+        Span<byte> nonce = stackalloc byte[NonceSize];
+        Nonce(head, nonce);
+        Span<byte> expected = stackalloc byte[TagSize];
+        ComputeTag(send: false, nonce, head.Slice(0, headLength), payload.AsSpan(first, payloadLength - first), expected);
+        return TagsEqual(expected, tag);
+    }
+
+    /// <summary>
+    /// AES-GCM-encrypts <paramref name="head"/> (at most <see cref="MaxHeadLength"/> bytes; the ciphertext is thrown
+    /// away) with <paramref name="associatedData"/>, under the send or the receive key, and writes the 16-byte tag.
+    /// </summary>
+    protected abstract void ComputeTag(bool send, ReadOnlySpan<byte> nonce, ReadOnlySpan<byte> head, ReadOnlySpan<byte> associatedData, Span<byte> tag);
+
+    /// <summary>The head's length: header, action and the payload's first byte.</summary>
+    private static int HeadLength(ReadOnlySpan<byte> header, int actionAndPayloadLength)
+    {
+        int actionLength = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(header.Slice(6));
+        return FrameCodec.HeaderSize + actionLength + (actionAndPayloadLength > actionLength ? 1 : 0);
+    }
+
+    /// <summary>Four zero bytes, then the frame's 8-byte sequence number from the header.</summary>
+    private static void Nonce(ReadOnlySpan<byte> head, Span<byte> nonce)
+    {
+        nonce.Slice(0, 4).Clear();
+        head.Slice(8, 8).CopyTo(nonce.Slice(4));
+    }
+}
+
+#if NET
+/// <summary>AES-GCM frame tags with .NET 8's <see cref="AesGcm"/>.</summary>
+internal sealed class GcmFrameMac : GcmFrameMacBase
+{
     private readonly AesGcm _send;
     private readonly AesGcm _receive;
 
@@ -321,76 +419,16 @@ internal sealed class GcmFrameMac : FrameMac
         && ((System.Runtime.Intrinsics.X86.Aes.IsSupported && System.Runtime.Intrinsics.X86.Pclmulqdq.IsSupported)
             || System.Runtime.Intrinsics.Arm.Aes.IsSupported);
 
-    public override bool Incremental => false;
-
-    public override IpcMessageIntegrity Integrity => IpcMessageIntegrity.AesGcm;
-
-    public override void Sign(byte[] buffer, int offset, int length)
-    {
-        int headLength = HeadLength(buffer.AsSpan(offset, FrameCodec.HeaderSize), length - FrameCodec.HeaderSize);
-        Span<byte> frame = buffer.AsSpan(offset, length);
-        SignParts(frame.Slice(0, headLength), frame.Slice(headLength), buffer.AsSpan(offset + length, TagSize));
-    }
-
-    public override void SignParts(ReadOnlySpan<byte> head, ReadOnlySpan<byte> rest, Span<byte> tag)
-    {
-        Span<byte> nonce = stackalloc byte[NonceSize];
-        Nonce(head, nonce);
-        Span<byte> discarded = stackalloc byte[MaxHeadLength];
-        _send.Encrypt(nonce, head, discarded.Slice(0, head.Length), tag, rest);
-    }
-
-    public override bool VerifyContiguous(byte[] buffer, int offset, int length)
-    {
-        int headLength = HeadLength(buffer.AsSpan(offset, FrameCodec.HeaderSize), length - FrameCodec.HeaderSize);
-        ReadOnlySpan<byte> frame = buffer.AsSpan(offset, length);
-        ReadOnlySpan<byte> head = frame.Slice(0, headLength);
-        Span<byte> nonce = stackalloc byte[NonceSize];
-        Nonce(head, nonce);
-        Span<byte> discarded = stackalloc byte[MaxHeadLength];
-        Span<byte> expected = stackalloc byte[TagSize];
-        _receive.Encrypt(nonce, head, discarded.Slice(0, headLength), expected, frame.Slice(headLength));
-        return TagsEqual(expected, buffer.AsSpan(offset + length, TagSize));
-    }
-
-    public override bool Verify(byte[] header, byte[] action, byte[] payload, int payloadLength, ReadOnlySpan<byte> tag)
-    {
-        Span<byte> head = stackalloc byte[MaxHeadLength];
-        int first = payloadLength > 0 ? 1 : 0;
-        int headLength = FrameCodec.HeaderSize + action.Length + first;
-        header.AsSpan(0, FrameCodec.HeaderSize).CopyTo(head);
-        action.AsSpan().CopyTo(head.Slice(FrameCodec.HeaderSize));
-        if (first == 1)
-        {
-            head[FrameCodec.HeaderSize + action.Length] = payload[0];
-        }
-
-        Span<byte> nonce = stackalloc byte[NonceSize];
-        Nonce(head, nonce);
-        Span<byte> discarded = stackalloc byte[MaxHeadLength];
-        Span<byte> expected = stackalloc byte[TagSize];
-        _receive.Encrypt(nonce, head.Slice(0, headLength), discarded.Slice(0, headLength), expected, payload.AsSpan(first, payloadLength - first));
-        return TagsEqual(expected, tag);
-    }
-
     public override void Dispose()
     {
         _send.Dispose();
         _receive.Dispose();
     }
 
-    /// <summary>The head's length: header, action and the payload's first byte.</summary>
-    private static int HeadLength(ReadOnlySpan<byte> header, int actionAndPayloadLength)
+    protected override void ComputeTag(bool send, ReadOnlySpan<byte> nonce, ReadOnlySpan<byte> head, ReadOnlySpan<byte> associatedData, Span<byte> tag)
     {
-        int actionLength = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(header.Slice(6));
-        return FrameCodec.HeaderSize + actionLength + (actionAndPayloadLength > actionLength ? 1 : 0);
-    }
-
-    /// <summary>Four zero bytes, then the frame's 8-byte sequence number from the header.</summary>
-    private static void Nonce(ReadOnlySpan<byte> head, Span<byte> nonce)
-    {
-        nonce.Slice(0, 4).Clear();
-        head.Slice(8, 8).CopyTo(nonce.Slice(4));
+        Span<byte> discarded = stackalloc byte[MaxHeadLength];
+        (send ? _send : _receive).Encrypt(nonce, head, discarded.Slice(0, head.Length), tag, associatedData);
     }
 }
 #endif

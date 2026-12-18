@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **AES-GCM on .NET Framework.** The netstandard2.0 build now uses AES-GCM frame tags through Windows CNG (`bcrypt.dll`) once the named-pipe transport is created, so `Auto` picks AES-GCM there too, about 4–5× faster than HMAC on large messages. The tags are identical to the .NET 8 build's, so mixed peers agree on AES-GCM. A known-answer test runs before CNG is used; if it fails, `Auto` stays on HMAC. No API changes.
 - **Faster event fan-out and receive path.** Sessions read through a pooled 64 KB buffer and parse whole frames from it without per-frame tasks, header or tag arrays. Repeated action names and event senders are decoded once. The host builds one outgoing frame per event for all subscribers. Event handlers run directly on the event loop unless a `HandlerSynchronizationContext` is set. What each delivery allocates fell from about 1.56 KB to 450 B. See docs/DESIGN.md §9.4. No API changes.
 - **Security options guide.** Every security setting's API docs now say what it does, the risks of each choice and what we recommend. docs/SECURITY.md §4 "Choosing security settings" compares them in tables, with a starting point for each common situation. Defaults are unchanged.
 - **Received events are bounded by bytes.** New `IpcOptions.MaxQueuedReceivedEventBytes` (default 16 MB) caps the events waiting for local handlers, next to the existing count limit. Before, slow handlers and large events could hold up to 1024 × `MaxMessageSize` (4 GB). Closes known limit 7 in docs/SECURITY.md.

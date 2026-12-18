@@ -23,7 +23,7 @@ Release candidate for 1.0. **All v1 phases (0–7) are done**:
 
 - **Core:** framing, sessions, Request and Command, keep-alive, logging, the in-memory transport.
 - **Transport and identity:** the named pipe transport with baseline protections, pipe permissions (`PipeAccess`), OS-verified peer identity (`PeerIdentity`).
-- **Security:** allowed-app rules, trusted hosts, per-action permissions, handshake modes (OS identity, pre-shared key, parent-child, custom), per-frame integrity tags (AES-GCM, or HMAC-SHA256 on .NET Framework), security presets.
+- **Security:** allowed-app rules, trusted hosts, per-action permissions, handshake modes (OS identity, pre-shared key, parent-child, custom), per-frame integrity tags (AES-GCM, through Windows CNG on .NET Framework, or HMAC-SHA256), security presets.
 - **Events:** topics with per-topic access, sticky values, slow-consumer policies and rate limits.
 - **File transfer:** a separate stream connection, 2 MB chunks, flow control, SHA-256 verification, safe file names, overwrite policies, resume.
 - **Adapters:** System.Text.Json (source-generated), Protobuf and Microsoft.Extensions.Logging.

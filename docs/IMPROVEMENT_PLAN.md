@@ -19,7 +19,7 @@ The work queue after 1.0.0-rc.2. A scheduled task checks this file every 5 hours
 3. [x] **Client event byte budget.** (#17) Bound received-but-unhandled events on the client by bytes as well as count (SECURITY.md known limit 7).
 4. [x] **Pooled serializer API.** (#18) `IIpcBufferSerializer<T>` (serialize into an `IBufferWriter<byte>`) and a pooled byte lease (`IpcPayload`), opt-in, so large messages skip the last two copies. Adapters for System.Text.Json and Protobuf.
 5. [x] **Faster event fan-out.** (#19: 12.7k events/s to 100 subscribers in CI) Reach at least 10k events/s to 100 subscribers on 4 cores (DESIGN.md Phase 4 target). Profile first; the candidates are encoding the event once and tagging per session, and cheaper per-subscriber writes.
-6. [ ] **AES-GCM on .NET Framework.** In WinIPC.Windows, an AES-GCM frame tag through CNG (`BCryptEncrypt`) for the netstandard2.0 build, so `Auto` picks AES-GCM there too.
+6. [~] **AES-GCM on .NET Framework.** (branch step/cng-aes-gcm) In WinIPC.Windows, an AES-GCM frame tag through CNG (`BCryptEncrypt`) for the netstandard2.0 build, so `Auto` picks AES-GCM there too.
 7. [ ] **Benchmark the remaining libraries.** Add UiPath.Ipc, MessagePipe.Interprocess and TinyIpc (broadcast) to the comparison harness, and update COMPARISON.md.
 
 ## v2 roadmap (DESIGN.md)

@@ -37,9 +37,12 @@ public enum IpcMessageIntegrity : byte
     Hmac = 1,
 
     /// <summary>
-    /// AES-256-GCM used as a MAC (GMAC), with the frame's sequence number as the nonce. Only on the .NET 8 build and CPUs
-    /// with AES instructions; about 4 to 5 times faster than <see cref="Hmac"/> (around 10 GB/s per core), which matters
-    /// for large messages. Setting it where it isn't supported throws <see cref="PlatformNotSupportedException"/> from <c>Build()</c>.
+    /// AES-256-GCM used as a MAC (GMAC), with the frame's sequence number as the nonce. About 4 to 5 times faster than
+    /// <see cref="Hmac"/> (around 10 GB/s per core), which matters for large messages. Available on the .NET 8 build with
+    /// a CPU that has AES instructions, and on the .NET Framework (netstandard2.0) build on Windows through CNG, once the
+    /// named-pipe transport has been created (WinIPC.Windows registers it then). Both builds give the same tags, so they
+    /// interoperate. Setting it where it isn't available throws <see cref="PlatformNotSupportedException"/> from
+    /// <c>Build()</c>.
     /// </summary>
     AesGcm = 2,
 
