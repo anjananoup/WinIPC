@@ -155,3 +155,47 @@ internal static class TaskTestExtensions
         return condition();
     }
 }
+
+/// <summary>Performs the client side of the OS-identity handshake by hand, for tests that then speak raw frames.</summary>
+internal static class RawHandshake
+{
+    /// <summary>Runs Hello → HelloAck → HelloProof → HelloDone. Returns the frame MAC (null without integrity) and the next sequence number.</summary>
+    public static async Task<(WinIPC.Protocol.FrameMac? Mac, long Sequence)> RunAsync(
+        System.IO.Stream stream, string appName = "raw", IpcMessageIntegrity integrity = IpcMessageIntegrity.Hmac)
+    {
+        long seq = 0;
+        byte[] header = new byte[WinIPC.Protocol.FrameCodec.HeaderSize];
+        byte[] nonce = WinIPC.Protocol.HandshakeCrypto.RandomBytes(WinIPC.Protocol.Handshake.NonceSize);
+        byte[] hello = WinIPC.Protocol.Handshake.EncodeHello(new WinIPC.Protocol.HelloMessage(
+            WinIPC.Protocol.FrameCodec.ProtocolVersion, 64 * 1024, 0, IpcHandshakeMode.OsIdentity, integrity, nonce, appName));
+        await WriteAsync(stream, WinIPC.Protocol.FrameKind.Hello, ++seq, hello);
+
+        WinIPC.Protocol.Frame? ackFrame = await WinIPC.Protocol.FrameCodec.ReadAsync(stream, header, 8192, System.Threading.CancellationToken.None);
+        Assert.Equal(WinIPC.Protocol.FrameKind.HelloAck, ackFrame!.Kind);
+        WinIPC.Protocol.HelloAckMessage ack = WinIPC.Protocol.Handshake.DecodeHelloAck(ackFrame.Payload);
+        Assert.Equal(WinIPC.Protocol.Handshake.Accepted, ack.Status);
+
+        await WriteAsync(stream, WinIPC.Protocol.FrameKind.HelloProof, ++seq, WinIPC.Protocol.Handshake.EncodeProof(Array.Empty<byte>()));
+        WinIPC.Protocol.Frame? doneFrame = await WinIPC.Protocol.FrameCodec.ReadAsync(stream, header, 8192, System.Threading.CancellationToken.None);
+        Assert.Equal(WinIPC.Protocol.FrameKind.HelloDone, doneFrame!.Kind);
+        (byte status, byte[] secret, _) = WinIPC.Protocol.Handshake.DecodeDone(doneFrame.Payload);
+        Assert.Equal(WinIPC.Protocol.Handshake.Accepted, status);
+
+        if (integrity == IpcMessageIntegrity.None)
+        {
+            return (null, seq);
+        }
+
+        byte[] transcript = WinIPC.Protocol.HandshakeCrypto.Hash(hello, ackFrame.Payload);
+        byte[] key = WinIPC.Protocol.HandshakeCrypto.SessionKey(secret, transcript, null);
+        (byte[] c2h, byte[] h2c) = WinIPC.Protocol.HandshakeCrypto.DirectionKeys(key);
+        return (new WinIPC.Protocol.FrameMac(c2h, h2c), seq);
+    }
+
+    private static async Task WriteAsync(System.IO.Stream stream, WinIPC.Protocol.FrameKind kind, long seq, byte[] payload)
+    {
+        byte[] bytes = WinIPC.Protocol.FrameCodec.Encode(kind, WinIPC.Protocol.FrameFlags.None, seq, 0, 0, null, payload);
+        await stream.WriteAsync(bytes, 0, bytes.Length);
+        await stream.FlushAsync();
+    }
+}

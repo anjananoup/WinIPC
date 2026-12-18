@@ -5,92 +5,313 @@ using System.Text;
 namespace WinIPC.Protocol;
 
 /// <summary>
-/// Handshake payloads.
-/// Hello:    [protocolVersion:1][maxMessageSize:4][features:4][appNameLength:2][appName UTF-8]
-/// HelloAck: [accepted:1][maxMessageSize:4][features:4][reasonLength:2][reason UTF-8]
+/// Handshake payloads (little-endian). Four messages, see docs/DESIGN.md §5.4 and §10:
+/// <code>
+/// Hello      C→H  [version:1][maxMessageSize:4][features:4][mode:1][integrity:1][clientNonce:32][textLen:2][appName]
+/// HelloAck   H→C  [status:1][maxMessageSize:4][features:4][mode:1][integrity:1][hostNonce:32][authLen:2][hostProof][textLen:2][appName or reason]
+/// HelloProof C→H  [authLen:2][clientProof]
+/// HelloDone  H→C  [status:1][secretLen:2][hostSecret][textLen:2][reason]
+/// </code>
 /// </summary>
 internal static class Handshake
 {
+    public const int NonceSize = 32;
+    public const int SecretSize = 32;
     public const int MaxTextBytes = 256;
+    public const int MaxAuthBytes = 4096;
 
-    public static byte[] EncodeHello(int maxMessageSize, int features, string appName)
-        => Encode(FrameCodec.ProtocolVersion, maxMessageSize, features, appName);
+    /// <summary>Largest handshake payload a reader accepts.</summary>
+    public const int MaxPayload = 64 + NonceSize + MaxAuthBytes + MaxTextBytes;
 
-    public static byte[] EncodeHelloAck(bool accepted, int maxMessageSize, int features, string reason)
-        => Encode(accepted ? (byte)1 : (byte)0, maxMessageSize, features, reason);
+    public const byte Rejected = 0;
+    public const byte Accepted = 1;
+    public const byte RejectedMismatch = 2;
 
-    public static HandshakeMessage Decode(byte[] payload, FrameKind kind)
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+
+    public static byte[] EncodeHello(HelloMessage m)
     {
-        if (payload.Length < 11)
-        {
-            throw new IpcProtocolViolationException($"{kind} payload is too short.");
-        }
-
-        ReadOnlySpan<byte> span = payload;
-        byte first = span[0];
-        int maxMessageSize = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(1));
-        int features = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(5));
-        int textLength = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(9));
-        if (textLength > MaxTextBytes || 11 + textLength != payload.Length)
-        {
-            throw new IpcProtocolViolationException($"{kind} payload has an invalid text length.");
-        }
-
-        if (maxMessageSize < 1024)
-        {
-            throw new IpcProtocolViolationException($"{kind} announces an invalid maximum message size {maxMessageSize}.");
-        }
-
-        string text;
-        try
-        {
-            text = new UTF8Encoding(false, true).GetString(payload, 11, textLength);
-        }
-        catch (ArgumentException)
-        {
-            throw new IpcProtocolViolationException($"{kind} text is not valid UTF-8.");
-        }
-
-        return new HandshakeMessage(first, maxMessageSize, features, text);
+        var w = new Writer();
+        w.Byte(m.Version).Int(m.MaxMessageSize).Int(m.Features).Byte((byte)m.Mode).Byte((byte)m.Integrity).Fixed(m.Nonce, NonceSize).Text(m.Text);
+        return w.ToArray();
     }
 
-    private static byte[] Encode(byte first, int maxMessageSize, int features, string text)
+    public static HelloMessage DecodeHello(byte[] payload)
     {
-        byte[] textBytes = Encoding.UTF8.GetBytes(Truncate(text ?? string.Empty));
-        byte[] buffer = new byte[11 + textBytes.Length];
-        Span<byte> span = buffer;
-        span[0] = first;
-        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(1), maxMessageSize);
-        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(5), features);
-        BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(9), (ushort)textBytes.Length);
-        textBytes.CopyTo(span.Slice(11));
-        return buffer;
+        var r = new Reader(payload, FrameKind.Hello);
+        var m = new HelloMessage(r.Byte(), r.Int(), r.Int(), (IpcHandshakeMode)r.Byte(), (IpcMessageIntegrity)r.Byte(), r.Fixed(NonceSize), r.Text());
+        r.End();
+        CheckMaxMessageSize(m.MaxMessageSize, FrameKind.Hello);
+        return m;
     }
 
-    private static string Truncate(string text)
+    public static byte[] EncodeHelloAck(HelloAckMessage m)
     {
-        // Keep well under MaxTextBytes even for 4-byte characters.
-        return text.Length > MaxTextBytes / 4 ? text.Substring(0, MaxTextBytes / 4) : text;
+        var w = new Writer();
+        w.Byte(m.Status).Int(m.MaxMessageSize).Int(m.Features).Byte((byte)m.Mode).Byte((byte)m.Integrity).Fixed(m.Nonce, NonceSize).Blob(m.Auth).Text(m.Text);
+        return w.ToArray();
+    }
+
+    public static HelloAckMessage DecodeHelloAck(byte[] payload)
+    {
+        var r = new Reader(payload, FrameKind.HelloAck);
+        var m = new HelloAckMessage(r.Byte(), r.Int(), r.Int(), (IpcHandshakeMode)r.Byte(), (IpcMessageIntegrity)r.Byte(), r.Fixed(NonceSize), r.Blob(), r.Text());
+        r.End();
+        if (m.Status == Accepted)
+        {
+            CheckMaxMessageSize(m.MaxMessageSize, FrameKind.HelloAck);
+        }
+
+        return m;
+    }
+
+    public static byte[] EncodeProof(byte[] auth) => new Writer().Blob(auth).ToArray();
+
+    public static byte[] DecodeProof(byte[] payload)
+    {
+        var r = new Reader(payload, FrameKind.HelloProof);
+        byte[] auth = r.Blob();
+        r.End();
+        return auth;
+    }
+
+    public static byte[] EncodeDone(byte status, byte[] secret, string text) => new Writer().Byte(status).Blob(secret).Text(text).ToArray();
+
+    public static (byte Status, byte[] Secret, string Text) DecodeDone(byte[] payload)
+    {
+        var r = new Reader(payload, FrameKind.HelloDone);
+        (byte, byte[], string) result = (r.Byte(), r.Blob(), r.Text());
+        r.End();
+        if (result.Item1 == Accepted && result.Item2.Length != SecretSize)
+        {
+            throw new IpcProtocolViolationException("HelloDone carries a session secret of the wrong size.");
+        }
+
+        return result;
+    }
+
+    private static void CheckMaxMessageSize(int value, FrameKind kind)
+    {
+        if (value < 1024)
+        {
+            throw new IpcProtocolViolationException($"{kind} announces an invalid maximum message size {value}.");
+        }
+    }
+
+    private sealed class Writer
+    {
+        private readonly System.Collections.Generic.List<byte> _bytes = new();
+
+        public Writer Byte(byte value)
+        {
+            _bytes.Add(value);
+            return this;
+        }
+
+        public Writer Int(int value)
+        {
+            byte[] b = new byte[4];
+            BinaryPrimitives.WriteInt32LittleEndian(b, value);
+            _bytes.AddRange(b);
+            return this;
+        }
+
+        public Writer Fixed(byte[] value, int size)
+        {
+            if (value.Length != size)
+            {
+                throw new ArgumentException($"Expected {size} bytes.");
+            }
+
+            _bytes.AddRange(value);
+            return this;
+        }
+
+        public Writer Blob(byte[] value)
+        {
+            if (value.Length > MaxAuthBytes)
+            {
+                throw new ArgumentException($"Handshake data is larger than {MaxAuthBytes} bytes.");
+            }
+
+            Short(value.Length);
+            _bytes.AddRange(value);
+            return this;
+        }
+
+        public Writer Text(string value)
+        {
+            string text = value ?? string.Empty;
+            if (text.Length > MaxTextBytes / 4)
+            {
+                text = text.Substring(0, MaxTextBytes / 4); // stays under MaxTextBytes even for 4-byte characters
+            }
+
+            byte[] bytes = Encoding.UTF8.GetBytes(text);
+            Short(bytes.Length);
+            _bytes.AddRange(bytes);
+            return this;
+        }
+
+        public byte[] ToArray() => _bytes.ToArray();
+
+        private void Short(int value)
+        {
+            _bytes.Add((byte)value);
+            _bytes.Add((byte)(value >> 8));
+        }
+    }
+
+    private sealed class Reader
+    {
+        private readonly byte[] _data;
+        private readonly FrameKind _kind;
+        private int _offset;
+
+        public Reader(byte[] data, FrameKind kind)
+        {
+            _data = data;
+            _kind = kind;
+        }
+
+        public byte Byte()
+        {
+            Need(1);
+            return _data[_offset++];
+        }
+
+        public int Int()
+        {
+            Need(4);
+            int value = BinaryPrimitives.ReadInt32LittleEndian(_data.AsSpan(_offset));
+            _offset += 4;
+            return value;
+        }
+
+        public byte[] Fixed(int size)
+        {
+            Need(size);
+            byte[] value = new byte[size];
+            Buffer.BlockCopy(_data, _offset, value, 0, size);
+            _offset += size;
+            return value;
+        }
+
+        public byte[] Blob()
+        {
+            int length = Short();
+            if (length > MaxAuthBytes)
+            {
+                throw new IpcProtocolViolationException($"{_kind} carries more than {MaxAuthBytes} bytes of handshake data.");
+            }
+
+            return Fixed(length);
+        }
+
+        public string Text()
+        {
+            int length = Short();
+            if (length > MaxTextBytes)
+            {
+                throw new IpcProtocolViolationException($"{_kind} text is longer than {MaxTextBytes} bytes.");
+            }
+
+            Need(length);
+            try
+            {
+                string text = StrictUtf8.GetString(_data, _offset, length);
+                _offset += length;
+                return text;
+            }
+            catch (ArgumentException)
+            {
+                throw new IpcProtocolViolationException($"{_kind} text is not valid UTF-8.");
+            }
+        }
+
+        public void End()
+        {
+            if (_offset != _data.Length)
+            {
+                throw new IpcProtocolViolationException($"{_kind} payload has {_data.Length - _offset} unexpected trailing bytes.");
+            }
+        }
+
+        private int Short()
+        {
+            Need(2);
+            int value = _data[_offset] | (_data[_offset + 1] << 8);
+            _offset += 2;
+            return value;
+        }
+
+        private void Need(int count)
+        {
+            if (_data.Length - _offset < count)
+            {
+                throw new IpcProtocolViolationException($"{_kind} payload is too short.");
+            }
+        }
     }
 }
 
-internal readonly struct HandshakeMessage
+internal sealed class HelloMessage
 {
-    public HandshakeMessage(byte first, int maxMessageSize, int features, string text)
+    public HelloMessage(byte version, int maxMessageSize, int features, IpcHandshakeMode mode, IpcMessageIntegrity integrity, byte[] nonce, string text)
     {
-        First = first;
+        Version = version;
         MaxMessageSize = maxMessageSize;
         Features = features;
+        Mode = mode;
+        Integrity = integrity;
+        Nonce = nonce;
         Text = text;
     }
 
-    /// <summary>Protocol version in Hello; accepted flag in HelloAck.</summary>
-    public byte First { get; }
+    public byte Version { get; }
 
     public int MaxMessageSize { get; }
 
     public int Features { get; }
 
-    /// <summary>App name in Hello; reject reason in HelloAck.</summary>
+    public IpcHandshakeMode Mode { get; }
+
+    public IpcMessageIntegrity Integrity { get; }
+
+    public byte[] Nonce { get; }
+
+    /// <summary>The client's app name.</summary>
+    public string Text { get; }
+}
+
+internal sealed class HelloAckMessage
+{
+    public HelloAckMessage(byte status, int maxMessageSize, int features, IpcHandshakeMode mode, IpcMessageIntegrity integrity, byte[] nonce, byte[] auth, string text)
+    {
+        Status = status;
+        MaxMessageSize = maxMessageSize;
+        Features = features;
+        Mode = mode;
+        Integrity = integrity;
+        Nonce = nonce;
+        Auth = auth;
+        Text = text;
+    }
+
+    public byte Status { get; }
+
+    public int MaxMessageSize { get; }
+
+    public int Features { get; }
+
+    public IpcHandshakeMode Mode { get; }
+
+    public IpcMessageIntegrity Integrity { get; }
+
+    public byte[] Nonce { get; }
+
+    public byte[] Auth { get; }
+
+    /// <summary>The host's app name when accepted; the reason when rejected.</summary>
     public string Text { get; }
 }

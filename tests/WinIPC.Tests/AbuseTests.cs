@@ -95,15 +95,12 @@ public class AbuseTests
         await host.StartAsync();
 
         using IIpcConnection raw = await transport.Inner.ConnectAsync("stall", TimeSpan.FromSeconds(5), CancellationToken.None);
-        long seq = 0;
-        await WriteAsync(raw.Stream, FrameCodec.Encode(FrameKind.Hello, FrameFlags.None, ++seq, 0, 0, null, Handshake.EncodeHello(64 * 1024, 0, "abuser")));
-        Frame? ack = await FrameCodec.ReadAsync(raw.Stream, new byte[FrameCodec.HeaderSize], 4096, CancellationToken.None);
-        Assert.Equal(FrameKind.HelloAck, ack!.Kind);
+        (FrameMac? mac, long seq) = await RawHandshake.RunAsync(raw.Stream, "abuser");
 
         transport.StallWrites = true; // from now on the host can't write anything; replies pile up
         for (int i = 0; i < 2000 && !disconnected.Task.IsCompleted; i++)
         {
-            await WriteAsync(raw.Stream, FrameCodec.Encode(FrameKind.Ping, FrameFlags.None, ++seq, 0, 0, null, ReadOnlySpan<byte>.Empty));
+            await WriteAsync(raw.Stream, FrameCodec.Encode(FrameKind.Ping, FrameFlags.None, ++seq, 0, 0, null, ReadOnlySpan<byte>.Empty, mac));
         }
 
         Assert.Equal(IpcDisconnectReason.ProtocolViolation, await disconnected.Task.WaitAsync(TimeSpan.FromSeconds(5)));

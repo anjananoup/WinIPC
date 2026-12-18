@@ -55,6 +55,11 @@ internal static unsafe class SecurityNativeMethods
     [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
     public static extern int CloseHandle(IntPtr handle);
 
+    public const uint WAIT_OBJECT_0 = 0;
+
+    [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
+    public static extern uint WaitForSingleObject(SafeProcessHandle handle, uint milliseconds);
+
     [DllImport(Kernel32, ExactSpelling = true)]
     public static extern IntPtr LocalFree(IntPtr memory);
 

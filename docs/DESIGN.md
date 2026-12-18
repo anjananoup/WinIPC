@@ -221,6 +221,14 @@ Trust is tied to the **connection and a session key**, never to a PID.
 
 Every mode uses nonces from both sides, a deadline, the agreement step from §4.4, and binds the transcript to the session key.
 
+**As implemented (Phase 3b).**
+- `options.Security.Handshake`: `IpcHandshake.OsIdentity` (default), `PreSharedKey(key)`, `ParentChild()`, `Custom(IIpcHandshakeAuthenticator)`. `options.Security.MessageIntegrity`: `Hmac` (default) or `None`. Hello carries both. If either differs from the host's, the host answers with a settings-mismatch status and the client gets `IpcSecurityMismatchException`. There is no fallback.
+- The host proves itself first (keyed modes), so a fake host learns nothing about the client's key. Proofs are compared in constant time.
+- Parent-child: `host.PrepareChild()` creates a 32-byte secret and writes it into an inheritable anonymous pipe. `launch.ApplyTo(psi)` puts the handle number into the child's environment, and `launch.ChildStarted(pid)` binds the secret to that process ID. The child calls `UseParentSecret()`, which reads the secret and clears the variable. A secret works once, only for the bound PID, and expires after `ChildConnectTimeout` (60 s). A failed attempt doesn't burn it.
+- Liveness: on every inbound frame, a non-blocking wait on the peer's process handle (kept since the handshake). Frames arriving more than `PeerExitGracePeriod` (2 s) after the peer exited close the session with `PeerProcessExited`. Frames still in the pipe buffer from a normal exit are accepted. This can be turned off with `CheckPeerLiveness`.
+- Sender stamping needs no frame field: handlers get `ctx.Sender`, the session's OS-verified peer. Clients have no way to name another sender.
+- Presets (`WinIPC.Windows`): `UseNamedPipes(IpcSecurityPreset.SameUserSession() / ServiceHost(sids) / PackagedApps(pfns) / ParentChild() / Default)` set the pipe permissions, peer rules and handshake together. HMAC stays on in all of them.
+
 ### 5.5 Limits that apply to every design
 The Windows security boundary is **user plus integrity level**. Same-user code with injection rights can read a session key from memory.
 WinIPC makes this harder, detects it where possible, and limits the damage through permissions. For hard isolation, run the host as a service or elevated, or use AppContainer or MSIX clients.
@@ -407,7 +415,7 @@ The pipe runs in byte mode. Every frame is a fixed 32-byte header, then the acti
 |---|---|---|---|
 | 0 | Magic `WI` | 2 | |
 | 2 | Version | 1 | Currently 1 |
-| 3 | Kind | 1 | Control: Hello, HelloAck, Ping, Pong, Cancel, Goodbye, ProtocolError. Request: Request, Response. Command: Command, CommandAck. Event and Stream kinds are reserved. |
+| 3 | Kind | 1 | Control: Hello, HelloAck, HelloProof, HelloDone, Ping, Pong, Cancel, Goodbye, ProtocolError. Request: Request, Response. Command: Command, CommandAck. Event and Stream kinds are reserved. |
 | 4 | Flags | 2 | AckRequired, Final, Compressed (reserved), Encrypted (reserved) |
 | 6 | ActionLength | 2 | UTF-8 byte length of the action or topic name, at most 256 |
 | 8 | Sequence | 8 | Per direction, starts at 1, must increase by exactly 1 |
@@ -416,7 +424,18 @@ The pipe runs in byte mode. Every frame is a fixed 32-byte header, then the acti
 | 28 | PayloadLength | 4 | Checked against the limit **before** allocation |
 | 32 | Action name | ActionLength | |
 | … | Payload | PayloadLength | |
-| … | MAC | 16 | Present only when `MessageIntegrity` is not `None` (Phase 3) |
+| … | MAC | 16 | After the handshake when `MessageIntegrity` is `Hmac`: HMAC-SHA256 over the header, action and payload exactly as sent, truncated to 16 bytes. Verified before anything in the frame is interpreted. |
+
+**Handshake payloads** (frames without MAC; the handshake ends with HelloDone):
+
+| Frame | Direction | Payload |
+|---|---|---|
+| Hello | C→H | version, max message size, features, handshake mode, integrity, 32-byte client nonce, app name |
+| HelloAck | H→C | status (accepted / rejected / settings mismatch), max message size, features, mode, integrity, 32-byte host nonce, host proof, app name or reason |
+| HelloProof | C→H | client proof |
+| HelloDone | H→C | status, 32-byte host secret, reason |
+
+Keys: `TH = SHA256(Hello ‖ HelloAck)`; `sessionKey = HMAC(hostSecret, "WinIPC/1 session key" ‖ TH ‖ modeSecret)`, where `modeSecret` is the pre-shared key, the child's secret or the custom authenticator's session secret (empty for OsIdentity). Each direction gets its own key, `HMAC(sessionKey, "WinIPC/1 client to host")` and `"… host to client"`, so a frame can't be reflected back. With a key: host proof `= HMAC(key, "WinIPC/1 host proof" ‖ SHA256(Hello) ‖ hostNonce)` and client proof `= HMAC(key, "WinIPC/1 client proof" ‖ TH)`.
 
 A Response payload starts with a 1-byte status (Success, Error, NotFound, Denied, Timeout, Cancelled, Busy). For an error, the status is followed by a 4-byte error code and a UTF-8 message.
 

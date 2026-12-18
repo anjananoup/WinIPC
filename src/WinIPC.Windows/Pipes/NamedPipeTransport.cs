@@ -62,6 +62,30 @@ public static class NamedPipeTransportExtensions
         return builder.UseTransport(new NamedPipeTransport(Configure(configure)));
     }
 
+    /// <summary>
+    /// Uses named pipes with a security preset: its pipe permissions, peer rules and handshake mode. <paramref name="configure"/>
+    /// runs after the preset, so it can change any transport setting.
+    /// </summary>
+    public static IpcHostBuilder UseNamedPipes(this IpcHostBuilder builder, IpcSecurityPreset preset, Action<NamedPipeTransportOptions>? configure = null)
+    {
+        if (builder is null)
+        {
+            throw new ArgumentNullException(nameof(builder));
+        }
+
+        if (preset is null)
+        {
+            throw new ArgumentNullException(nameof(preset));
+        }
+
+        builder.Configure(o => preset.Apply(o.Security));
+        return builder.UseNamedPipes(o =>
+        {
+            o.Access = preset.Access;
+            configure?.Invoke(o);
+        });
+    }
+
     /// <summary>Uses named pipes. The pipe name is the builder's endpoint.</summary>
     public static IpcClientBuilder UseNamedPipes(this IpcClientBuilder builder, Action<NamedPipeTransportOptions>? configure = null)
     {

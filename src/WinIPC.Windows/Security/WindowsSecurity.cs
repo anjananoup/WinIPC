@@ -158,6 +158,17 @@ internal static unsafe class WindowsSecurity
         return null;
     }
 
+    /// <summary>When the process exited, or null while it runs.</summary>
+    public static DateTimeOffset? GetExitTime(SafeProcessHandle process)
+    {
+        if (WaitForSingleObject(process, 0) != WAIT_OBJECT_0)
+        {
+            return null;
+        }
+
+        return GetProcessTimes(process, out _, out long exited, out _, out _) != 0 ? DateTimeOffset.FromFileTime(exited) : DateTimeOffset.UtcNow;
+    }
+
     public static DateTimeOffset? GetStartTime(SafeProcessHandle process)
         => GetProcessTimes(process, out long created, out _, out _, out _) != 0 ? DateTimeOffset.FromFileTime(created) : null;
 

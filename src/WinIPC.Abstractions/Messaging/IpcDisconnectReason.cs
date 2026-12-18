@@ -17,6 +17,8 @@ public enum IpcDisconnectReason
     TransportError,
     /// <summary>The peer rules were updated and no longer allow the peer.</summary>
     AccessRevoked,
+    /// <summary>The peer's process exited but frames kept arriving on its connection, so the connection was closed.</summary>
+    PeerProcessExited,
 }
 
 /// <summary>Data for the event raised when a session ends.</summary>

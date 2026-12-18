@@ -154,3 +154,27 @@ public class IpcRequestFailedException : IpcException
     /// <summary>The error code, when <see cref="Status"/> is <see cref="IpcStatus.Error"/>.</summary>
     public int ErrorCode { get; }
 }
+
+/// <summary>
+/// The two sides use different security settings (handshake mode or message integrity). WinIPC never falls back to the
+/// weaker setting; align the settings on both sides.
+/// </summary>
+public class IpcSecurityMismatchException : IpcHandshakeException
+{
+    /// <summary>Creates the exception.</summary>
+    public IpcSecurityMismatchException()
+    {
+    }
+
+    /// <summary>Creates the exception with a message.</summary>
+    public IpcSecurityMismatchException(string message)
+        : base(message)
+    {
+    }
+
+    /// <summary>Creates the exception with a message and the exception that caused it.</summary>
+    public IpcSecurityMismatchException(string message, Exception innerException)
+        : base(message, innerException)
+    {
+    }
+}

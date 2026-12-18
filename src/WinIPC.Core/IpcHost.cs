@@ -20,6 +20,7 @@ public sealed class IpcHost : IDisposable
     private readonly IIpcLogger _logger;
     private readonly ConcurrentDictionary<long, IpcSession> _sessions = new();
     private readonly CancellationTokenSource _stopping = new();
+    private readonly ConcurrentDictionary<IpcChildLaunch, byte> _childLaunches = new();
     private IIpcListener? _listener;
     private Task? _acceptLoop;
     private int _state; // 0 new, 1 started, 2 stopped
@@ -32,6 +33,7 @@ public sealed class IpcHost : IDisposable
         _transport = transport;
         _options = options;
         _logger = options.Logger;
+        _options.FindChildLaunch = FindChildLaunch;
     }
 
     /// <summary>The endpoint name, for example the pipe name.</summary>
@@ -230,6 +232,42 @@ public sealed class IpcHost : IDisposable
                 Interlocked.Decrement(ref _reservedSlots);
             }
         }
+    }
+
+    /// <summary>
+    /// Creates a one-time secret for a child process this host is about to start. Needs
+    /// <see cref="IpcHandshake.ParentChild"/>. See <see cref="IpcChildLaunch"/> for the steps.
+    /// </summary>
+    public IpcChildLaunch PrepareChild()
+    {
+        if (_options.Security.Handshake.Mode != IpcHandshakeMode.ParentChild)
+        {
+            throw new InvalidOperationException("PrepareChild needs Security.Handshake = IpcHandshake.ParentChild().");
+        }
+
+        foreach (IpcChildLaunch stale in _childLaunches.Keys.Where(l => l.IsExpired || l.IsUsed).ToList())
+        {
+            _childLaunches.TryRemove(stale, out _);
+        }
+
+        var launch = new IpcChildLaunch(_options.ChildConnectTimeout);
+        _childLaunches[launch] = 0;
+        return launch;
+    }
+
+    /// <summary>
+    /// The pending launch for a connecting process: the one bound to its process ID, or, when the transport can't tell the
+    /// process ID, the only pending one. Expired and used launches don't count.
+    /// </summary>
+    private IpcChildLaunch? FindChildLaunch(int? processId)
+    {
+        var live = _childLaunches.Keys.Where(l => !l.IsExpired && !l.IsUsed).ToList();
+        if (processId is int pid)
+        {
+            return live.FirstOrDefault(l => l.ProcessId == pid);
+        }
+
+        return live.Count == 1 ? live[0] : null;
     }
 
     /// <summary>

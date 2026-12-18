@@ -57,4 +57,12 @@ public static class IpcEventIds
     public const int PermissionDenied = 7002;
     /// <summary>A live session was closed because new rules no longer allow its peer.</summary>
     public const int AccessRevoked = 7003;
+    /// <summary>A frame failed its HMAC check (tampered, replayed or forged).</summary>
+    public const int FrameAuthenticationFailed = 7004;
+    /// <summary>Frames kept arriving after the authenticated peer process exited: its connection handle may be in other hands.</summary>
+    public const int PeerProcessExited = 7005;
+    /// <summary>The two sides use different security settings.</summary>
+    public const int SecurityMismatch = 7006;
+    /// <summary>The peer failed the handshake proof (wrong key or secret).</summary>
+    public const int HandshakeProofFailed = 7007;
 }

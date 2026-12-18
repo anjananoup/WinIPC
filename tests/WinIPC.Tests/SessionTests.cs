@@ -183,14 +183,13 @@ public class SessionTests
         using (host)
         {
             using RawClient raw = await RawClient.ConnectAsync(transport, "ver");
-            byte[] hello = Handshake.EncodeHello(4096, 0, "old");
-            hello[0] = 9;
+            byte[] hello = Handshake.EncodeHello(new HelloMessage(9, 4096, 0, IpcHandshakeMode.OsIdentity, IpcMessageIntegrity.Hmac, new byte[Handshake.NonceSize], "old"));
             await raw.SendAsync(FrameKind.Hello, payload: hello);
 
             Frame? ack = await raw.ReadAsync();
             Assert.Equal(FrameKind.HelloAck, ack!.Kind);
-            HandshakeMessage message = Handshake.Decode(ack.Payload, FrameKind.HelloAck);
-            Assert.Equal(0, message.First);
+            HelloAckMessage message = Handshake.DecodeHelloAck(ack.Payload);
+            Assert.Equal(Handshake.Rejected, message.Status);
             Assert.Contains("protocol version", message.Text, StringComparison.Ordinal);
         }
     }
@@ -230,6 +229,7 @@ public class SessionTests
         private readonly IIpcConnection _connection;
         private readonly byte[] _header = new byte[FrameCodec.HeaderSize];
         private long _sequence;
+        private FrameMac? _mac;
 
         private RawClient(IIpcConnection connection)
         {
@@ -240,17 +240,12 @@ public class SessionTests
             => new RawClient(await transport.ConnectAsync(endpoint, TimeSpan.FromSeconds(5), CancellationToken.None));
 
         public async Task HandshakeAsync()
-        {
-            await SendAsync(FrameKind.Hello, payload: Handshake.EncodeHello(64 * 1024, 0, "raw"));
-            Frame? ack = await ReadAsync();
-            Assert.Equal(FrameKind.HelloAck, ack!.Kind);
-            Assert.Equal(1, Handshake.Decode(ack.Payload, FrameKind.HelloAck).First);
-        }
+            => (_mac, _sequence) = await RawHandshake.RunAsync(_connection.Stream);
 
         public Task SendAsync(FrameKind kind, byte[]? payload = null, string? action = null, long correlationId = 0, long? sequence = null)
         {
             long seq = sequence ?? ++_sequence;
-            byte[] bytes = FrameCodec.Encode(kind, FrameFlags.None, seq, correlationId, 0, action is null ? null : FrameCodec.EncodeAction(action), payload ?? Array.Empty<byte>());
+            byte[] bytes = FrameCodec.Encode(kind, FrameFlags.None, seq, correlationId, 0, action is null ? null : FrameCodec.EncodeAction(action), payload ?? Array.Empty<byte>(), _mac);
             return WriteRawAsync(bytes);
         }
 
@@ -260,7 +255,7 @@ public class SessionTests
             await _connection.Stream.FlushAsync();
         }
 
-        public Task<Frame?> ReadAsync() => FrameCodec.ReadAsync(_connection.Stream, _header, 1024 * 1024, CancellationToken.None);
+        public Task<Frame?> ReadAsync() => FrameCodec.ReadAsync(_connection.Stream, _header, 1024 * 1024, CancellationToken.None, _mac);
 
         public async Task<int> ReadToEndAsync()
         {
