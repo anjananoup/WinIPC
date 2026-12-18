@@ -34,8 +34,12 @@ Console.WriteLine("|---|---|---|---|---|---|---|");
 var subjects = new List<ISubject>();
 if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
 {
+    // Diagnostic order: each variant twice, interleaved, to separate warm-up effects from real differences.
+    subjects.Add(new WinIpcSubject(IpcMessageIntegrity.None));
+    subjects.Add(new WinIpcSubject(IpcMessageIntegrity.Hmac));
     subjects.Add(new WinIpcSubject(IpcMessageIntegrity.Auto));
     subjects.Add(new WinIpcSubject(IpcMessageIntegrity.Hmac));
+    subjects.Add(new WinIpcSubject(IpcMessageIntegrity.Auto));
     subjects.Add(new WinIpcSubject(IpcMessageIntegrity.None));
 }
 
