@@ -946,18 +946,34 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
 
         public void TimeoutAfter(TimeSpan delay) => _source.CancelAfter(delay);
 
+        /// <summary>
+        /// Cancels on the thread pool, never on the read loop: cancellation callbacks and handler continuations
+        /// may run inline, and must not stall reading or dispose the source while it is cancelling.
+        /// </summary>
         public void CancelByPeer()
         {
             Volatile.Write(ref _cancelledByPeer, 1);
-            if (Volatile.Read(ref _disposed) == 0)
+            ThreadPool.QueueUserWorkItem(static state => ((InboundRequest)state!).CancelCore(), this);
+        }
+
+        private void CancelCore()
+        {
+            if (Volatile.Read(ref _disposed) == 1)
             {
-                try
-                {
-                    _source.Cancel();
-                }
-                catch (ObjectDisposedException)
-                {
-                }
+                return;
+            }
+
+            try
+            {
+                _source.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+#pragma warning disable CA1031 // A user's cancellation callback failing must not crash the thread pool.
+            catch (AggregateException)
+#pragma warning restore CA1031
+            {
             }
         }
 

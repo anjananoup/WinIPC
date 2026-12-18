@@ -110,11 +110,7 @@ public class RequestTests
         using InMemoryPair pair = await InMemoryPair.StartAsync(host =>
             host.Requests.Handle("slow", Str, Str, async (string s, IpcRequestContext ctx, CancellationToken ct) =>
             {
-                using (ct.Register(() => handlerCancelled.TrySetResult(true)))
-                {
-                    await Task.Delay(Timeout.Infinite, ct);
-                }
-
+                await WaitUntilCancelledAsync(ct, handlerCancelled);
                 return s;
             }));
 
@@ -170,11 +166,7 @@ public class RequestTests
             host.Requests.Handle("slow", Str, Str, async (string s, IpcRequestContext ctx, CancellationToken ct) =>
             {
                 started.TrySetResult(true);
-                using (ct.Register(() => handlerCancelled.TrySetResult(true)))
-                {
-                    await Task.Delay(Timeout.Infinite, ct);
-                }
-
+                await WaitUntilCancelledAsync(ct, handlerCancelled);
                 return s;
             }));
 
@@ -305,6 +297,20 @@ public class RequestTests
 
         Assert.Equal("on-context", result.Value);
         Assert.True(context.PostCount > 0);
+    }
+
+    /// <summary>Waits until <paramref name="ct"/> fires, signals <paramref name="cancelled"/>, and rethrows.</summary>
+    private static async Task WaitUntilCancelledAsync(CancellationToken ct, TaskCompletionSource<bool> cancelled)
+    {
+        try
+        {
+            await Task.Delay(Timeout.Infinite, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            cancelled.TrySetResult(true);
+            throw;
+        }
     }
 
     private sealed class ThrowingSerializer : IIpcSerializer<int>
