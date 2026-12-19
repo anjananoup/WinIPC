@@ -19,7 +19,7 @@ Documentation:
 
 ## Status
 
-Release candidate for 1.0. **All v1 phases (0–7) are done**:
+Release candidate for 1.0 (`1.0.0-rc.3`, not yet on NuGet). **All v1 phases (0–7) and most of the v2 roadmap are done**. Still planned: a MessagePack adapter, metrics and tracing hooks, and batch file transfer (docs/DESIGN.md §13).
 
 - **Core:** framing, sessions, Request and Command, keep-alive, logging, the in-memory transport.
 - **Transport and identity:** the named pipe transport with baseline protections, pipe permissions (`PipeAccess`), OS-verified peer identity (`PeerIdentity`).
@@ -27,10 +27,11 @@ Release candidate for 1.0. **All v1 phases (0–7) are done**:
 - **Events:** topics with per-topic access, sticky values, slow-consumer policies and rate limits.
 - **File transfer:** a separate stream connection, 2 MB chunks, flow control, SHA-256 verification, safe file names, overwrite policies, resume.
 - **Adapters:** System.Text.Json (source-generated), Protobuf and Microsoft.Extensions.Logging.
+- **Typed contracts:** a source generator turns `[IpcContract]` interfaces into client proxies and handler registrations, with no reflection.
 - **Process hardening:** `IpcProcessHardening.Apply()` denies handle duplication, memory writes and remote threads to other processes of the user and tightens DLL loading (opt-in, step by step).
 - **Broker mode:** `IpcBus` broadcasts between apps with no dedicated host; a named mutex elects a broker, and another member takes over when it exits.
 - **Handle passing:** files, shared memory, events, mutexes and semaphores passed to the peer with least access, verified on arrival, off by default (`IpcHandles`, `IpcSharedMemory`).
-- **Implicit routing:** hosts advertise actions in a registry (the Windows registry, per user or machine-wide), and `IpcActionRouter` sends to an action without knowing the endpoint.
+- **Implicit routing:** hosts advertise actions in a registry (the Windows registry, per user or machine-wide), and `IpcActionRouter` sends to an action without knowing the endpoint. With an activator it starts the app first if none is running.
 - **Hardening:** fuzzing in CI, benchmarks, a wire protocol spec and a security review.
 
 | Package | Contents |
@@ -173,7 +174,7 @@ long token = (await client.ShareFileAsync(log.SafeFileHandle, FileAccess.Read)).
 long size = (await client.Requests.SendAsync("file.size", token, IpcSerializers.Int64, IpcSerializers.Int64)).GetValueOrThrow();
 ```
 
-See docs/DESIGN.md §9.8 and docs/SECURITY.md §4 for who can pass handles to whom and the risks.
+Both peers need 1.0.0-rc.3 or later. Toward an older peer, sharing fails with `HandleNotAccepted` and the session stays up. See docs/DESIGN.md §9.8 and docs/SECURITY.md §4 for who can pass handles to whom and the risks.
 
 ## Build and test
 

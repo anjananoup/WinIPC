@@ -60,6 +60,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     private long _nextCorrelationId;
     private long _sendSequence;
     private long _receiveSequence;
+    private int _peerFeatures; // the peer's Hello or HelloAck features, set once during the handshake
     private const int CoalesceBytes = 64 * 1024;
 
     // Request, response and command payloads at least this large are read into buffers rented from ArrayPool<byte>.Shared
@@ -194,7 +195,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                 IpcEncryption encryption = _options.Security.Encryption;
                 int features = IntegrityNegotiation.ClientFeatures(integrity, encryption);
                 byte[] clientNonce = HandshakeCrypto.RandomBytes(Handshake.NonceSize);
-                byte[] hello = Handshake.EncodeHello(new HelloMessage(FrameCodec.ProtocolVersion, _options.MaxMessageSize, features, handshake.Mode, IntegrityNegotiation.ClientOffer(integrity), clientNonce, _options.AppName));
+                byte[] hello = Handshake.EncodeHello(new HelloMessage(FrameCodec.ProtocolVersion, _options.MaxMessageSize, features | IntegrityNegotiation.FeatureHandleFrames, handshake.Mode, IntegrityNegotiation.ClientOffer(integrity), clientNonce, _options.AppName));
                 await WriteDirectAsync(FrameKind.Hello, hello, token).ConfigureAwait(false);
 
                 Frame ackFrame = await ReadHandshakeFrameAsync(FrameKind.HelloAck, token).ConfigureAwait(false);
@@ -227,6 +228,8 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                     _logger.Write(IpcLogLevel.Warning, IpcEventIds.SecurityMismatch, Reason);
                     throw new IpcSecurityMismatchException(Reason);
                 }
+
+                _peerFeatures = ack.Features;
 
                 // The host proves itself first, so a fake host learns nothing about our key.
                 bool pinned = handshake.Mode == IpcHandshakeMode.PinnedHostKey;
@@ -387,7 +390,8 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                     IpcHandshakeMode.PinnedHostKey => SignPinnedProof(handshake.SigningKey!, helloFrame.Payload, hostNonce, agreement!.PublicKey),
                     _ => Array.Empty<byte>(),
                 };
-                int ackFeatures = IntegrityNegotiation.LocalFeatures | (encrypted ? IntegrityNegotiation.FeatureEncryption : 0);
+                int ackFeatures = IntegrityNegotiation.LocalFeatures | IntegrityNegotiation.FeatureHandleFrames | (encrypted ? IntegrityNegotiation.FeatureEncryption : 0);
+                _peerFeatures = hello.Features;
                 byte[] ack = Handshake.EncodeHelloAck(new HelloAckMessage(Handshake.Accepted, _options.MaxMessageSize, ackFeatures, handshake.Mode, chosen!.Value, hostNonce, hostProof, _options.AppName));
                 await WriteDirectAsync(FrameKind.HelloAck, ack, token).ConfigureAwait(false);
 
@@ -1550,6 +1554,12 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         if (!IsConnected)
         {
             return IpcResult<byte[]>.Failure(IpcStatus.Disconnected, IpcErrorCodes.None, "The session is closed.");
+        }
+
+        if ((_peerFeatures & IntegrityNegotiation.FeatureHandleFrames) == 0)
+        {
+            // An older peer would close the session on an unknown frame kind.
+            return IpcResult<byte[]>.Failure(IpcStatus.Denied, IpcErrorCodes.HandleNotAccepted, "The peer's WinIPC version can't receive handles.");
         }
 
         Exchange exchange = await SendAndWaitAsync(kind, FrameFlags.None, null, payload, _options.DefaultRequestTimeout, cancellationToken).ConfigureAwait(false);

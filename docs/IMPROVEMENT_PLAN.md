@@ -35,4 +35,4 @@ The work queue after 1.0.0-rc.2. A scheduled task checks this file every 5 hours
 
 ## Wrap-up
 
-16. [~] **Release candidate.** Update DESIGN.md (status table), COMPARISON.md, BENCHMARKS.md, CHANGELOG.md and the version; a final review across all changes.
+16. [x] **Release candidate.** (#30) Update DESIGN.md (status table), COMPARISON.md, BENCHMARKS.md, CHANGELOG.md and the version; a final review across all changes.

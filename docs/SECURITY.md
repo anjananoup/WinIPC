@@ -231,13 +231,28 @@ The review covered the protocol layer, handshake and key schedule, session state
 - **Logging.** Payload contents are never logged. Exception details are sent to peers only when `IncludeExceptionDetails` is on.
 - **AES-GCM frame tags (1.0.0-rc.2).** GCM is only safe if a nonce is never reused under a key. The nonce is the sender's sequence number, which starts at 1 and only grows, under keys that are new for every session and every stream connection (each derived through HMAC from the session key with its own label), so it can't repeat. A replayed frame carries a valid tag for its old sequence number and is rejected by the sequence check. Changing the integrity offer or answer in the handshake changes the transcript and therefore the session key, so the session fails rather than weakens, and `None` is only chosen when both sides set it. `LargePayloadTests` flips bytes across every part of a frame and checks that each change is caught; the live fuzz test runs AES-GCM sessions.
 - **Pooled receive buffers (1.0.0-rc.2).** Request, response and command payloads of 16 KB or more are rented from `ArrayPool<byte>.Shared`. Each frame has one owner that gives the buffer back once, after the handler or the waiting caller has deserialized it; giving it back twice is impossible (`Frame.Release` is idempotent), and a frame that is dropped without release is simply collected. Serializers only see a span of exactly the payload length, so bytes left in a reused buffer are never exposed. `LargePayloadTests` runs 48 concurrent mixed-size requests and checks every echo byte for byte.
-- **Pooled send buffers and `IpcPayload` (after rc.2).**
+- **Pooled send buffers and `IpcPayload` (1.0.0-rc.3).**
   - A body serialized by an `IIpcBufferSerializer<T>`, or taken from an `IpcPayload`, belongs to exactly one outgoing frame. The write loop returns it to the pool only after every write of its batch has finished or failed, or when it drops the frame at close. A body that never reaches the queue is returned by the code that serialized it.
   - Only the body's own range is written, so whatever else sits in a rented buffer never goes on the wire.
   - A received `IpcPayload` takes the frame's buffer: the frame's own release then does nothing, so the buffer has one owner.
   - Pooled buffers aren't cleared when they go back to `ArrayPool<byte>.Shared`, so other code in the same process that rents from that pool can see old message bytes. That's the same trust boundary as the process's memory.
   - `PooledPayloadTests` runs 48 concurrent echoes of mixed sizes through this path, with every integrity mode, and checks every byte.
 - **Reflection and AOT.** No reflection anywhere; every project is AOT- and trim-analyzed with warnings as errors, and the samples are published with Native AOT in CI.
+
+## 5a. Release-candidate review (1.0.0-rc.3)
+
+A review across everything added after rc.2: the pooled payload path, AES-GCM through CNG, payload encryption, `PinnedHostKey`, the action registry and activation, handle passing, broker mode and process hardening. It concentrated on how the features interact and on mixed-version peers.
+
+| # | Finding | Severity | Fix |
+|---|---|---|---|
+| 6 | **Handle-passing frames sent to an older peer closed the session.** A peer from before handle passing treats frame kinds 64–67 as a protocol violation. A `Share…Async` call toward it ended the whole session, with every request in flight | Medium (availability; no data exposed) | New handshake feature bit 3 (PROTOCOL.md §4). A peer without it gets `Denied`/`HandleNotAccepted` locally, and nothing is sent. `SessionTests.Handle_frames_go_only_to_peers_that_announce_them` |
+| 7 | **The process-hardening DACL check was wrong on elevated machines** (found by CI) | Low (test and sample only) | An administrator token with `SeDebugPrivilege` enabled bypasses every process DACL. The test and sample now check with it disabled, and §4.2 states the limit |
+
+Checked, no change needed:
+- **Interactions.** Handle frames, bus traffic and routed calls use the session's normal frame path, so they carry the same tags, sequence numbers and encryption as requests. Handle values never travel in user messages, only opaque tokens.
+- **Downgrades.** Encryption, `PinnedHostKey` and handle frames are announced in Hello and HelloAck, which both sides hash into the session key when integrity is on. A changed feature bit then makes the session fail instead of weakening it.
+- **Defaults.** Every new option keeps the earlier behaviour until the caller turns it on: encryption `Off`, no accepted handle kinds, no activator, no bus trust rules (documented as "never for events that matter"), and hardening only when `Apply` is called.
+- **Elevation.** `WindowsActivator` refuses per-user registry entries in elevated processes and services. The bus mutex refuses one created by another account. Pushing a handle into a peer needs a right that already allows far more (limit 1).
 
 ## 6. Fuzzing
 

@@ -12,6 +12,24 @@ Options: `latency`, `throughput`, `events`, `transfer`, `crypto` or `all`. Integ
 
 Host and client run in one process. Every number includes the full stack: framing, frame tags, sequence checks, dispatch and serialization of byte arrays. **Treat the numbers as indicative.** They come from shared 4-CPU machines whose speed varies a lot from run to run (the raw-pipe reference below ranged from 0.6 to 1.7 ms per 1 MB echo); compare numbers from the same run only. CI runs the named-pipe benchmark on every Windows build, and its log has the latest figures.
 
+## Named pipes on Windows (1.0.0-rc.3)
+
+`all --pipes --size 1GB` in CI on the release-candidate build (GitHub Actions `windows-latest`, 4 CPUs, .NET 8, default `Auto` integrity, so AES-GCM tags). One run; the sections below explain where each gain came from.
+
+| Benchmark | Default (AES-GCM tags) | HMAC-SHA256 | Encrypted (AES-GCM) | `IpcPayload` (pooled, no copies) |
+|---|---|---|---|---|
+| Request latency 16 B, p50 / p99 | 50 µs / 112 µs | 48 µs / 106 µs | 51 µs / 114 µs | 53 µs / 130 µs |
+| Request latency 1 KB, p50 | 49 µs | 41 µs | 40 µs | 41 µs |
+| Request latency 64 KB, p50 | 225 µs | 302 µs | 212 µs | 221 µs |
+| Request latency 1 MB, p50 / allocated per request | 1.37 ms / 2.07 MB | 2.08 ms / 2.08 MB | 1.44 ms / 2.09 MB | 1.21 ms / 24 KB |
+| Requests, 64 in flight (256 B) | 284,800/s | | | |
+| Commands without ack, 256 in flight | 616,600/s | | | |
+| Events to 1 / 10 / 100 subscribers | 529,400 / 125,400 / 13,200 events/s | | | |
+| Deliveries to 100 subscribers | 1.32 M/s | | | |
+| File transfer, 1 GB, 2 MB chunks, SHA-256 verified | 614 MB/s, peak working set 130 MB | | | |
+
+The Phase 4 target, 10k events/s to 100 subscribers on 4 cores, is met (13.2k). On the .NET Framework build, `Auto` also picks AES-GCM, through CNG.
+
 ## Named pipes on Windows (1.0.0-rc.2)
 
 GitHub Actions `windows-latest`, 4 CPUs, Windows 10.0.26100, .NET 8. Both columns come from the same CI run.
@@ -38,7 +56,7 @@ GitHub Actions `windows-latest`, 4 CPUs, Windows 10.0.26100, .NET 8. Both column
 
 With four threads tagging at once (separate keys), the per-frame costs stay about the same for both algorithms.
 
-**AES-GCM on .NET Framework (after rc.2).** The netstandard2.0 build tags frames with AES-GCM through Windows CNG. The `crypto` mode measures it on Windows through the library's own frame MACs. CI run of the change (`windows-latest`):
+**AES-GCM on .NET Framework (1.0.0-rc.3).** The netstandard2.0 build tags frames with AES-GCM through Windows CNG. The `crypto` mode measures it on Windows through the library's own frame MACs. CI run of the change (`windows-latest`):
 
 | Frame | HMAC-SHA256 | AES-GCM (.NET 8) | AES-GCM (CNG, the .NET Framework path) |
 |---|---|---|---|
@@ -56,7 +74,7 @@ From a few KB up, CNG is as fast as .NET 8's AES-GCM, about 4.4 times HMAC. On t
 
 In the comparison harness, measured against a raw `NamedPipeStream` echo in the same run, a 1 MB request took 3.5–4× the raw pipe's time in rc.1. In rc.2 it takes about 2.1× with the default AES-GCM tags, about 3× with HMAC, and about 1.25× with integrity off.
 
-## Payload encryption (after rc.2)
+## Payload encryption (1.0.0-rc.3)
 
 `Security.Encryption` encrypts each frame's action and payload with AES-256-GCM. CI run of the change (`windows-latest`, 4 CPUs, .NET 8, named pipes, default `Auto` integrity), with and without `--encrypt`:
 
@@ -80,7 +98,7 @@ Per frame through the library (`crypto` mode):
 
 Encrypting costs no more than the tag alone: GCM hashes the same bytes either way, and AES-CTR runs alongside GHASH on AES-NI CPUs. Latency and file transfer don't change beyond run-to-run noise. Throughput with many small requests in flight drops by up to a quarter in this run; part of that is noise between runs on shared CI machines. Encrypted large frames are copied once more on send, which shows up as a little more CPU, not as latency.
 
-## Pooled messages with `IpcPayload` (after rc.2)
+## Pooled messages with `IpcPayload` (1.0.0-rc.3)
 
 `latency --pipes` and `latency --pipes --payload` in one CI run (GitHub Actions `windows-latest`, default AES-GCM tags). This runner was slower than the one in the table above, so compare the two columns with each other, not with that table.
 
@@ -98,7 +116,7 @@ With byte arrays, each 1 MB echo allocates two 1 MB arrays, one per side, for th
 
 On a local Unix-socket transport, the same change took a 1 MB echo from about 2 ms to 1.35 ms and an 8 MB echo from 21 ms to 11–12 ms. Serializers that implement `IIpcBufferSerializer<T>`, such as the JSON and Protobuf adapters, skip the send-side array in the same way. The in-memory transport copies every write, so it doesn't show the difference.
 
-## Event fan-out and the buffered reader (after rc.2)
+## Event fan-out and the buffered reader (1.0.0-rc.3)
 
 `all --pipes` in CI (GitHub Actions `windows-latest`, 4 CPUs, default AES-GCM tags): the last run on main before the change, and the run of the change's pull request. The runners differ, so treat the request rows as a sanity check rather than a gain. The event rows moved far more than runners vary.
 

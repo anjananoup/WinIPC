@@ -22,6 +22,13 @@ internal static class IntegrityNegotiation
     /// <summary>In Hello: the client refuses a session that isn't encrypted (so the host can say why it fails).</summary>
     public const int FeatureEncryptionRequired = 4;
 
+    /// <summary>
+    /// Hello and HelloAck feature bit: this side understands the handle-passing frames (kinds 64–67). It answers them,
+    /// even if only to refuse. Peers from before handle passing treat those frames as a protocol violation and close the
+    /// session, so nothing sends them to a peer that didn't announce this bit.
+    /// </summary>
+    public const int FeatureHandleFrames = 8;
+
     /// <summary>Features a host announces in HelloAck (for diagnostics; the host's choice is what counts).</summary>
     public static int LocalFeatures => FrameMac.AesGcmSupported ? FeatureAesGcm : 0;
 

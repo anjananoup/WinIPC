@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 1.0.0-rc.3
+
+**Everything planned for v2 except three small items, plus the v1 improvements found after rc.2.** Typed contracts from a source generator, payload encryption, pinned host keys, Android-style action routing with activation, secure handle passing, a broker-elected broadcast bus, and a client process hardening helper. Every new security option is off or set to the Windows default unless documented otherwise, and docs/SECURITY.md gives each one's behaviour, risks and a recommendation. Still planned: a MessagePack adapter, metrics and tracing hooks, and batch file transfer (docs/DESIGN.md §13).
+
+Wire compatibility: rc.3 hosts and clients talk to rc.2 peers. Handshake mode `PinnedHostKey` and encryption are used only when both sides opt in. Handle-passing frames go only to a peer that announces the new handshake feature bit 3. Toward an older peer, sharing fails locally with `HandleNotAccepted` and the session stays up (docs/PROTOCOL.md §4).
 
 - **Client process hardening.** `IpcProcessHardening.Apply(IpcHardeningOptions)` (WinIPC.Windows) hardens the current process step by step and reports each step in `IpcHardeningResult`.
   - On by default:

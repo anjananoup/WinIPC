@@ -164,6 +164,36 @@ public class SessionTests
     }
 
     [Fact]
+    public async Task Handle_frames_go_only_to_peers_that_announce_them()
+    {
+        // A raw client announces no features, like a peer from before handle passing, which would close the session
+        // on frame kind 64. The host refuses locally and the session stays up.
+        (IpcHost host, InMemoryTransport transport, _, _) = await StartHostAsync("old-peer");
+        using (host)
+        {
+            using RawClient raw = await RawClient.ConnectAsync(transport, "old-peer");
+            await raw.HandshakeAsync();
+            Assert.True(await TaskTestExtensions.EventuallyAsync(() => host.Sessions.Count == 1));
+            var old = (WinIPC.Sessions.IpcSession)host.Sessions.Single();
+
+            IpcResult<byte[]> refused = await old.ExchangeHandleFrameAsync(FrameKind.HandleOffer, new byte[19], CancellationToken.None);
+            Assert.Equal(IpcStatus.Denied, refused.Status);
+            Assert.Equal(IpcErrorCodes.HandleNotAccepted, refused.ErrorCode);
+            Assert.Contains("version", refused.ErrorMessage, StringComparison.Ordinal);
+            Assert.True(old.IsConnected);
+        }
+
+        // A current peer announces the bit and answers the frame itself (here: no handle support in memory).
+        using InMemoryPair pair = await InMemoryPair.StartAsync();
+        var current = (WinIPC.Sessions.IpcSession)pair.HostSession;
+        IpcResult<byte[]> answered = await current.ExchangeHandleFrameAsync(FrameKind.HandleOffer, new byte[19], CancellationToken.None);
+        Assert.Equal(IpcStatus.Denied, answered.Status);
+        Assert.Equal(IpcErrorCodes.HandleNotAccepted, answered.ErrorCode);
+        Assert.Contains("transport", answered.ErrorMessage, StringComparison.Ordinal);
+        Assert.True(current.IsConnected);
+    }
+
+    [Fact]
     public async Task Handshake_times_out_when_the_client_says_nothing()
     {
         (IpcHost host, InMemoryTransport transport, TestLogger log, _) = await StartHostAsync("mute", o => o.HandshakeTimeout = TimeSpan.FromMilliseconds(100));
