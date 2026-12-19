@@ -97,6 +97,15 @@ public sealed class WindowsActionRegistry : IIpcActionRegistry
                 }
 
                 SetValue(entry, "Priority", RegDword, BitConverter.GetBytes(registration.Priority));
+                if (registration.Activation is { } activation)
+                {
+                    SetValue(entry, "ActivationKind", RegDword, BitConverter.GetBytes((int)activation.Kind));
+                    SetString(entry, "ActivationTarget", activation.Target);
+                    if (activation.Arguments is not null)
+                    {
+                        SetString(entry, "ActivationArguments", activation.Arguments);
+                    }
+                }
                 SetValue(entry, "Registered", RegQword, BitConverter.GetBytes(DateTime.UtcNow.ToFileTimeUtc()));
                 if (registration.Properties.Count > 0)
                 {
@@ -247,6 +256,7 @@ public sealed class WindowsActionRegistry : IIpcActionRegistry
                     ? new DateTimeOffset(DateTime.FromFileTimeUtc(fileTime))
                     : DateTimeOffset.MinValue,
             };
+            registration.Activation = ReadActivation(entry);
             IntPtr properties = Open(entry, "Properties", KeyRead);
             if (properties != IntPtr.Zero)
             {
@@ -268,6 +278,25 @@ public sealed class WindowsActionRegistry : IIpcActionRegistry
         finally
         {
             RegCloseKey(entry);
+        }
+    }
+
+    /// <summary>The entry's activation; null when it has none or it doesn't parse (the entry is still usable while the app runs).</summary>
+    private static IpcActivation? ReadActivation(IntPtr entry)
+    {
+        byte[]? kind = GetValue(entry, "ActivationKind", RegDword);
+        if (kind is not { Length: 4 })
+        {
+            return null;
+        }
+
+        try
+        {
+            return IpcActivation.From((IpcActivationKind)BitConverter.ToInt32(kind, 0), GetString(entry, "ActivationTarget"), GetString(entry, "ActivationArguments"));
+        }
+        catch (ArgumentException)
+        {
+            return null;
         }
     }
 

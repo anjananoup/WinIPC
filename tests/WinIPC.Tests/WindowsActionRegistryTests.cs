@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32;
 using WinIPC.Windows;
@@ -95,6 +96,86 @@ public sealed class WindowsActionRegistryTests : IDisposable
         }
 
         Assert.Empty(registry.Find("a"));
+    }
+
+    [WindowsFact]
+    public void Activation_entries_round_trip_and_bad_ones_are_dropped()
+    {
+        WindowsActionRegistry registry = WindowsActionRegistry.ForTests(_path);
+        string exe = System.IO.Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        registry.Register(new IpcActionRegistration("a", "exe") { Activation = IpcActivation.Executable(exe, "/c exit 0") });
+        registry.Register(new IpcActionRegistration("a", "uri") { Activation = IpcActivation.Uri("contoso-print:start") });
+        registry.Register(new IpcActionRegistration("a", "custom") { Activation = IpcActivation.Custom("service:printer") });
+        registry.Register(new IpcActionRegistration("a", "none"));
+
+        IpcActionRegistration[] found = registry.Find("a").OrderBy(r => r.Endpoint, StringComparer.Ordinal).ToArray();
+        Assert.Equal(new[] { "custom", "exe", "none", "uri" }, found.Select(r => r.Endpoint));
+        Assert.Equal(IpcActivationKind.Custom, found[0].Activation!.Kind);
+        Assert.Equal(exe, found[1].Activation!.Target);
+        Assert.Equal("/c exit 0", found[1].Activation!.Arguments);
+        Assert.Null(found[2].Activation);
+        Assert.Equal("contoso-print:start", found[3].Activation!.Target);
+
+        // Someone rewrites the entry to a relative path: the activation is dropped, the entry stays usable.
+        using (RegistryKey actions = Registry.CurrentUser.OpenSubKey(_path)!)
+        {
+            using RegistryKey action = actions.OpenSubKey(actions.GetSubKeyNames()[0])!;
+            foreach (string name in action.GetSubKeyNames())
+            {
+                using RegistryKey entry = action.OpenSubKey(name, writable: true)!;
+                if ((string)entry.GetValue("Endpoint")! == "exe")
+                {
+                    entry.SetValue("ActivationTarget", "cmd.exe");
+                }
+            }
+        }
+
+        IpcActionRegistration rewritten = registry.Find("a").Single(r => r.Endpoint == "exe");
+        Assert.Null(rewritten.Activation);
+
+        // Registering again without an activation removes the old one.
+        registry.Register(new IpcActionRegistration("a", "uri"));
+        Assert.Null(registry.Find("a").Single(r => r.Endpoint == "uri").Activation);
+    }
+
+    [WindowsFact]
+    public async Task The_activator_starts_executables_and_respects_its_policy()
+    {
+        string exe = System.IO.Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        var perUser = new IpcActionRegistration("a", "e") { Activation = IpcActivation.Executable(exe, "/c exit 0"), Scope = IpcActionScope.CurrentUser };
+        var machine = new IpcActionRegistration("a", "e") { Activation = IpcActivation.Executable(exe, "/c exit 0"), Scope = IpcActionScope.Machine };
+
+        await new WindowsActivator(allowPerUserEntries: true).ActivateAsync(perUser, CancellationToken.None);
+        var strict = new WindowsActivator(allowPerUserEntries: false);
+        Assert.False(strict.AllowsPerUserEntries);
+        UnauthorizedAccessException refused = await Assert.ThrowsAsync<UnauthorizedAccessException>(() => strict.ActivateAsync(perUser, CancellationToken.None));
+        Assert.Contains("machine-wide", refused.Message, StringComparison.Ordinal);
+        await strict.ActivateAsync(machine, CancellationToken.None);
+
+        var missing = new IpcActionRegistration("a", "e") { Activation = IpcActivation.Executable(@"C:\WinIPC\does-not-exist.exe"), Scope = IpcActionScope.Machine };
+        await Assert.ThrowsAsync<System.IO.FileNotFoundException>(() => strict.ActivateAsync(missing, CancellationToken.None));
+
+        var custom = new IpcActionRegistration("a", "e") { Activation = IpcActivation.Custom("x"), Scope = IpcActionScope.Machine };
+        await Assert.ThrowsAsync<NotSupportedException>(() => strict.ActivateAsync(custom, CancellationToken.None));
+        var recorder = new RecordingActivator();
+        await new WindowsActivator(allowPerUserEntries: false, custom: recorder).ActivateAsync(custom, CancellationToken.None);
+        Assert.Same(custom, recorder.Last);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => strict.ActivateAsync(new IpcActionRegistration("a", "e") { Scope = IpcActionScope.Machine }, CancellationToken.None));
+
+        // The default decides from this process; CI runners are elevated, desktops usually aren't. Either way it answers.
+        _ = WindowsActivator.Default.AllowsPerUserEntries;
+    }
+
+    private sealed class RecordingActivator : IIpcActivator
+    {
+        public IpcActionRegistration? Last { get; private set; }
+
+        public Task ActivateAsync(IpcActionRegistration registration, CancellationToken cancellationToken)
+        {
+            Last = registration;
+            return Task.CompletedTask;
+        }
     }
 
     [WindowsFact]

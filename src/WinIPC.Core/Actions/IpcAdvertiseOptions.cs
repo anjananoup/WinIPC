@@ -19,6 +19,13 @@ public sealed class IpcAdvertiseOptions
     /// </summary>
     public bool KeepAfterStop { get; set; }
 
+    /// <summary>
+    /// How a router may start this app when it isn't running, for example
+    /// <c>IpcActivation.Executable(Environment.ProcessPath!, "--background")</c>. Default null. Useful with
+    /// <see cref="KeepAfterStop"/>, so the entry stays while the app is closed.
+    /// </summary>
+    public IpcActivation? Activation { get; set; }
+
     /// <summary>Extra values copied into each registration's <see cref="IpcActionRegistration.Properties"/>.</summary>
     public IDictionary<string, string> Properties { get; } = new Dictionary<string, string>(StringComparer.Ordinal);
 }

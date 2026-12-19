@@ -38,6 +38,20 @@ public sealed class IpcActionRouterOptions
     /// </summary>
     public bool SkipHostsWithoutHandler { get; set; } = true;
 
+    /// <summary>
+    /// Starts a registered app when none is running (registrations with an <see cref="IpcActionRegistration.Activation"/>).
+    /// Default null: only running apps are used. WinIPC.Windows has <c>WindowsActivator</c>.
+    /// </summary>
+    /// <remarks>
+    /// <b>Security:</b> starting a program named in a registry runs it with this process's rights. Per-user entries can be
+    /// written by any process of the user, so a process with more rights than its user (elevated, a service) must not start
+    /// them; <c>WindowsActivator</c> refuses by default. The started host is checked like any other before anything is sent.
+    /// </remarks>
+    public IIpcActivator? Activator { get; set; }
+
+    /// <summary>How long to wait for a started app to accept the connection. Default 30 seconds.</summary>
+    public TimeSpan ActivationTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
     /// <summary>Logger for routing decisions. Default: none.</summary>
     public IIpcLogger Logger { get; set; } = NullIpcLogger.Instance;
 
@@ -60,6 +74,11 @@ public sealed class IpcActionRouterOptions
             throw new ArgumentException("CandidateTimeout must be more than zero and at most 5 minutes.");
         }
 
+        if (ActivationTimeout < TimeSpan.FromSeconds(1) || ActivationTimeout > TimeSpan.FromMinutes(10))
+        {
+            throw new ArgumentException("ActivationTimeout must be between 1 second and 10 minutes.");
+        }
+
         if (Logger is null)
         {
             throw new ArgumentException("Logger must not be null.");
@@ -77,6 +96,11 @@ public sealed class IpcActionRouterOptions
 /// them in order and uses the first one that connects. A host that isn't running, isn't trusted by the client's rules, fails
 /// the handshake or (for requests) has no handler is skipped and logged. Connections are kept, one per endpoint, and
 /// reused until they drop or the router is disposed.</para>
+/// <para><b>Activation:</b> with an <see cref="IpcActionRouterOptions.Activator"/>, when no registered app can be reached,
+/// the router starts the first candidate that has an <see cref="IpcActionRegistration.Activation"/> and waits up to
+/// <see cref="IpcActionRouterOptions.ActivationTimeout"/> for it; the message is sent once it connects. If it doesn't come
+/// up, the next startable candidate is tried. Concurrent calls for the same app start it once.
+/// <see cref="SendCommandToAllAsync"/> only reaches running apps.</para>
 /// <para><b>Security:</b> clients come from your factory, so every connection gets the factory's <c>TrustHosts</c> rules
 /// and handshake. Registrations can be written by any process that can write the registry, so without such rules any app
 /// of the user could claim your action. <b>Recommendation:</b> give the factory <c>TrustHosts</c> rules (signer or package)
@@ -131,14 +155,22 @@ public sealed class IpcActionRouter : IDisposable
     public async Task<IpcClient> ConnectAsync(string action, CancellationToken cancellationToken = default)
     {
         var failures = new StringBuilder();
-        foreach (IpcActionRegistration candidate in Candidates(action))
+        List<IpcActionRegistration> candidates = Candidates(action);
+        foreach (IpcActionRegistration candidate in candidates)
         {
-            IpcClient? client = await TryConnectAsync(candidate, failures, cancellationToken).ConfigureAwait(false);
+            IpcClient? client = await TryConnectAsync(candidate, failures, activate: false, cancellationToken).ConfigureAwait(false);
             if (client is not null)
             {
                 Routed(action, candidate);
                 return client;
             }
+        }
+
+        (IpcActionRegistration Candidate, IpcClient Client)? started = await ActivateAsync(candidates, failures, cancellationToken).ConfigureAwait(false);
+        if (started is { } s)
+        {
+            Routed(action, s.Candidate);
+            return s.Client;
         }
 
         throw NotRouted(action, failures);
@@ -169,9 +201,10 @@ public sealed class IpcActionRouter : IDisposable
         {
             var failures = new StringBuilder();
             IpcResult<TResponse>? notFound = null;
-            foreach (IpcActionRegistration candidate in Candidates(action))
+            List<IpcActionRegistration> candidates = Candidates(action);
+            foreach (IpcActionRegistration candidate in candidates)
             {
-                IpcClient? client = await TryConnectAsync(candidate, failures, cancellationToken).ConfigureAwait(false);
+                IpcClient? client = await TryConnectAsync(candidate, failures, activate: false, cancellationToken).ConfigureAwait(false);
                 if (client is null)
                 {
                     continue;
@@ -187,6 +220,13 @@ public sealed class IpcActionRouter : IDisposable
 
                 Routed(action, candidate);
                 return result;
+            }
+
+            // Start an app only when none could be reached; an app without the handler still answered.
+            if (notFound is null && await ActivateAsync(candidates, failures, cancellationToken).ConfigureAwait(false) is { } started)
+            {
+                Routed(action, started.Candidate);
+                return await started.Client.Requests.SendAsync(action, View(body), IpcSerializers.Payload, responseSerializer, timeout, cancellationToken).ConfigureAwait(false);
             }
 
             return notFound ?? throw NotRouted(action, failures);
@@ -228,7 +268,7 @@ public sealed class IpcActionRouter : IDisposable
             var results = new List<KeyValuePair<IpcActionRegistration, IpcResult>>();
             foreach (IpcActionRegistration candidate in Candidates(action))
             {
-                IpcClient? client = await TryConnectAsync(candidate, failures, cancellationToken).ConfigureAwait(false);
+                IpcClient? client = await TryConnectAsync(candidate, failures, activate: false, cancellationToken).ConfigureAwait(false);
                 if (client is null)
                 {
                     continue;
@@ -286,7 +326,7 @@ public sealed class IpcActionRouter : IDisposable
     /// <summary>A view of the body for one send; the send reads it until it completes and returns nothing to a pool.</summary>
     private static IpcPayload View(OutgoingBody body) => IpcPayload.Wrap(body.Array, body.Offset, body.Length);
 
-    private IEnumerable<IpcActionRegistration> Candidates(string action)
+    private List<IpcActionRegistration> Candidates(string action)
     {
         IReadOnlyList<IpcActionRegistration> candidates = Resolve(action);
         if (candidates.Count == 0)
@@ -297,10 +337,35 @@ public sealed class IpcActionRouter : IDisposable
 
         // The same endpoint may be registered twice (per user and per machine); try it once.
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        return candidates.Where(c => seen.Add(c.Endpoint));
+        return candidates.Where(c => seen.Add(c.Endpoint)).ToList();
     }
 
-    private async Task<IpcClient?> TryConnectAsync(IpcActionRegistration candidate, StringBuilder failures, CancellationToken cancellationToken)
+    /// <summary>Starts the first startable candidate that comes up in time; null when none does or there is no activator.</summary>
+    private async Task<(IpcActionRegistration Candidate, IpcClient Client)?> ActivateAsync(List<IpcActionRegistration> candidates, StringBuilder failures, CancellationToken cancellationToken)
+    {
+        if (_options.Activator is null)
+        {
+            return null;
+        }
+
+        foreach (IpcActionRegistration candidate in candidates.Where(c => c.Activation is not null))
+        {
+            IpcClient? client = await TryConnectAsync(candidate, failures, activate: true, cancellationToken).ConfigureAwait(false);
+            if (client is not null)
+            {
+                return (candidate, client);
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// The connected client for <paramref name="candidate"/>, connecting if needed; null, with the reason in
+    /// <paramref name="failures"/>, when it can't be reached. With <paramref name="activate"/>, starts the app first and
+    /// waits up to <see cref="IpcActionRouterOptions.ActivationTimeout"/> for it.
+    /// </summary>
+    private async Task<IpcClient?> TryConnectAsync(IpcActionRegistration candidate, StringBuilder failures, bool activate, CancellationToken cancellationToken)
     {
         Connection connection;
         lock (_connections)
@@ -317,6 +382,7 @@ public sealed class IpcActionRouter : IDisposable
             }
         }
 
+        // One caller at a time per endpoint, so concurrent calls connect, and start the app, once.
         await connection.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -327,6 +393,11 @@ public sealed class IpcActionRouter : IDisposable
 
             connection.Client?.Dispose();
             connection.Client = null;
+            if (activate && !await StartAsync(candidate, failures, cancellationToken).ConfigureAwait(false))
+            {
+                return null;
+            }
+
             IpcClient client;
             try
             {
@@ -338,41 +409,60 @@ public sealed class IpcActionRouter : IDisposable
                 return null;
             }
 
+            TimeSpan budget = activate ? _options.ActivationTimeout : _options.CandidateTimeout;
             using var attempt = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            attempt.CancelAfter(_options.CandidateTimeout);
-            try
+            attempt.CancelAfter(budget);
+            while (true)
             {
-                await client.ConnectAsync(attempt.Token).ConfigureAwait(false);
-                lock (_connections)
+                try
                 {
-                    if (_disposed)
+                    await client.ConnectAsync(attempt.Token).ConfigureAwait(false);
+                    lock (_connections)
                     {
-                        // Dispose ran while this connect was in flight; it couldn't see this client.
-                        client.Dispose();
-                        throw new ObjectDisposedException(nameof(IpcActionRouter));
+                        if (_disposed)
+                        {
+                            // Dispose ran while this connect was in flight; it couldn't see this client.
+                            client.Dispose();
+                            throw new ObjectDisposedException(nameof(IpcActionRouter));
+                        }
+
+                        connection.Client = client;
                     }
 
-                    connection.Client = client;
+                    return client;
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    client.Dispose();
+                    Skipped(candidate.Action, candidate, (activate ? "it was started but didn't answer within " : "it didn't answer within ") + Seconds(budget), failures);
+                    return null;
+                }
+                catch (Exception ex) when (activate && ex is TimeoutException or System.IO.IOException)
+                {
+                    // A started app may take a while to listen: keep trying until the activation timeout.
+                }
+                catch (Exception ex) when (ex is IpcException or TimeoutException or System.IO.IOException or UnauthorizedAccessException)
+                {
+                    client.Dispose();
+                    Skipped(candidate.Action, candidate, ex.GetType().Name + ": " + ex.Message, failures);
+                    return null;
+                }
+                catch
+                {
+                    client.Dispose();
+                    throw;
                 }
 
-                return client;
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
-                client.Dispose();
-                Skipped(candidate.Action, candidate, "it didn't answer within " + _options.CandidateTimeout.TotalSeconds.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + " s", failures);
-                return null;
-            }
-            catch (Exception ex) when (ex is IpcException or TimeoutException or System.IO.IOException or UnauthorizedAccessException)
-            {
-                client.Dispose();
-                Skipped(candidate.Action, candidate, ex.GetType().Name + ": " + ex.Message, failures);
-                return null;
-            }
-            catch
-            {
-                client.Dispose();
-                throw;
+                try
+                {
+                    await Task.Delay(100, attempt.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    client.Dispose();
+                    Skipped(candidate.Action, candidate, "it was started but didn't answer within " + Seconds(budget), failures);
+                    return null;
+                }
             }
         }
         finally
@@ -380,6 +470,25 @@ public sealed class IpcActionRouter : IDisposable
             connection.Gate.Release();
         }
     }
+
+    /// <summary>Asks the activator to start the candidate's app; false, with the reason recorded, if that fails.</summary>
+    private async Task<bool> StartAsync(IpcActionRegistration candidate, StringBuilder failures, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _options.Activator!.ActivateAsync(candidate.Clone(), cancellationToken).ConfigureAwait(false);
+            _logger.Write(IpcLogLevel.Information, IpcEventIds.ActionAppActivated, $"Started '{candidate.Endpoint}' ({candidate.Scope}, {candidate.Activation}) for action '{candidate.Action}'.");
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            _logger.Write(IpcLogLevel.Warning, IpcEventIds.ActionActivationFailed, $"Couldn't start '{candidate.Endpoint}' ({candidate.Scope}) for action '{candidate.Action}'.", ex);
+            Skipped(candidate.Action, candidate, "starting it failed: " + ex.Message, failures);
+            return false;
+        }
+    }
+
+    private static string Seconds(TimeSpan time) => time.TotalSeconds.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + " s";
 
     private void Routed(string action, IpcActionRegistration candidate)
         => _logger.Write(IpcLogLevel.Debug, IpcEventIds.ActionRouted, $"Action '{action}' routed to '{candidate.Endpoint}' ({candidate.Scope}).");

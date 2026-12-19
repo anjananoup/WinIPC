@@ -31,7 +31,7 @@ v1 ships only what is needed for secure, AOT-safe IPC between Windows apps. Ever
 | In v1 | Moved to v2 |
 |---|---|
 | Named pipe transport plus in-memory transport (for tests) | Action registry and implicit routing (done) |
-| Four message types: Event, Request, Command, Stream (with file transfer) | Activation (URI, registered exe, `IActivator`) |
+| Four message types: Event, Request, Command, Stream (with file transfer) | Activation (URI, registered exe, `IIpcActivator`) (done) |
 | Security settings, presets and baseline protections (§4) | Secure handle passing |
 | `PeerIdentity`, allowed-app rules, client checks of the host (§5.1–5.2) | Broker mode (broadcast without a dedicated host) |
 | Handshake modes `OsIdentity`, `ParentChild`, `PreSharedKey`, `Custom` | Handshake mode `PinnedHostKey` (done) |
@@ -426,7 +426,7 @@ completed: file =>   // ReceivedFile { Path, Size, Sha256, Sender, Duration }
 | # | Feature | Why |
 |---|---|---|
 | 1 | **Action registry and implicit routing** *(v2, done: §9.6)* | Like Android's implicit intents: apps register which actions they handle, and a client sends to an action without knowing the host |
-| 2 | **Activation** *(v2)* | Start the target through URI protocol activation, a registered exe or a custom `IActivator`, and queue messages until it connects |
+| 2 | **Activation** *(v2, done: §9.7)* | Start the target through URI protocol activation, a registered exe or a custom `IActivator`, and queue messages until it connects |
 | 3 | **Secure handle passing** *(v2)* | Send file, event or shared-memory handles with `DuplicateHandle` into a verified peer. This covers rare zero-copy needs without a shared-memory transport. |
 | 4 | **Peer validation hooks** | `OnPeerConnecting(PeerIdentity) → Accept/Reject` |
 | 5 | **Security audit sink** | `ISecurityAuditSink`, kept apart from debug logging |
@@ -534,6 +534,29 @@ Apps claim actions in a registry; a client names the action and the router finds
   - The message is serialized once, so retries and fan-out reuse the bytes, and an `IpcPayload` is taken once.
   - Failures throw `IpcRoutingException`, listing each candidate and why it was skipped. Log IDs are 10000–10003.
 - **Security.** A registry entry is a claim, not a credential. Every process of the user can write HKCU, so trust comes from the client factory's `TrustHosts` rules or a `PinnedHostKey` handshake, which run on every connect; candidates that fail them are skipped before any message is sent. Only administrators can write HKLM, and `Filter = r => r.Scope == IpcActionScope.Machine` limits privileged actions to those entries. AppContainer apps usually can't read the registry and should use an explicit endpoint.
+
+### 9.7 Activation (v2)
+
+A registration can say how to start its app (`IpcActionRegistration.Activation`):
+
+- `IpcActivation.Executable(path, args)`: an absolute local path. PATH search, relative paths, network shares and quotes in the path are refused. Arguments are passed as written.
+- `IpcActivation.Uri(uri)`: shell protocol activation, which also starts packaged apps. `file:` URIs, paths and one-letter schemes (drives) are refused.
+- `IpcActivation.Custom(text)`: for your own `IIpcActivator`.
+
+Hosts set it with `IpcAdvertiseOptions.Activation`, usually together with `KeepAfterStop`. `WindowsActionRegistry` stores it as `ActivationKind`, `ActivationTarget` and `ActivationArguments`; an entry whose activation doesn't parse keeps working but loses the activation.
+
+**Router.** Activation happens when `IpcActionRouterOptions.Activator` is set and no candidate could be reached:
+- The router starts the first candidate with an activation, then keeps connecting until `ActivationTimeout` (30 s); the caller's message is sent once the app answers.
+- If that app fails to start or doesn't answer, the next candidate is tried.
+- Concurrent calls wait on the same per-endpoint gate, so an app is started once.
+- No app is started when a running app answered `NotFound`, or for `SendCommandToAllAsync`.
+
+**`WindowsActivator`** (WinIPC.Windows):
+- Runs executables with `UseShellExecute = false` and the executable's folder as the working directory; opens URIs through the shell.
+- Hands `Custom` entries to an optional inner activator.
+- Refuses per-user entries in a privileged process (elevated, above medium integrity, or SYSTEM, LocalService or NetworkService), unless `allowPerUserEntries: true` is passed. Otherwise any program of the user could get code run with those rights.
+
+Started apps are checked like any other host before anything is sent. Log IDs 10004–10005.
 
 ## 10. Frame format (v1)
 
@@ -660,4 +683,4 @@ Every phase above is implemented and merged. How the exit criteria came out:
 | 7 | Fuzzing in CI, benchmarks, protocol spec, threat model and review (5 findings fixed, see SECURITY.md §5) |
 
 ### v2 (after 1.0)
-Activation, secure handle passing, broker mode, client process hardening, MessagePack adapter, metrics and tracing hooks, batch file transfer.
+Secure handle passing, broker mode, client process hardening, MessagePack adapter, metrics and tracing hooks, batch file transfer.
