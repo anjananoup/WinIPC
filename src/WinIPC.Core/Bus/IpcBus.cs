@@ -174,7 +174,8 @@ public sealed class IpcBus : IDisposable
 
     /// <summary>
     /// Publishes an event to every subscribed member. Waits up to <see cref="IpcBusOptions.PublishWaitTimeout"/> for a
-    /// connection to the broker. With <paramref name="requireAck"/>, the result says whether the broker accepted it.
+    /// connection to the broker, and if the broker goes away while sending, waits for the next one and tries once more.
+    /// With <paramref name="requireAck"/>, the result says whether the broker accepted it.
     /// </summary>
     public async Task<IpcResult> PublishAsync<T>(string topic, T message, IIpcSerializer<T> serializer, bool requireAck = false, CancellationToken cancellationToken = default)
     {
@@ -189,7 +190,26 @@ public sealed class IpcBus : IDisposable
             return new IpcResult(IpcStatus.Disconnected, IpcErrorCodes.None, $"No broker for bus '{Name}' answered within {_options.PublishWaitTimeout}.");
         }
 
-        return await client.Events.PublishAsync(topic, message, serializer, requireAck, cancellationToken).ConfigureAwait(false);
+        IpcResult result = await client.Events.PublishAsync(topic, message, serializer, requireAck, cancellationToken).ConfigureAwait(false);
+        if (result.Status != IpcStatus.Disconnected || Volatile.Read(ref _state) != 1)
+        {
+            return result;
+        }
+
+        // The broker went away under us (a failover): wait for the next connection and try once more.
+        await WaitDisconnectNoticedAsync(client, cancellationToken).ConfigureAwait(false);
+        return await WaitConnectedAsync(_options.PublishWaitTimeout, cancellationToken).ConfigureAwait(false)
+            ? await client.Events.PublishAsync(topic, message, serializer, requireAck, cancellationToken).ConfigureAwait(false)
+            : result;
+    }
+
+    /// <summary>Waits briefly until the client has noticed a closed session, so IsConnected no longer reports the old broker.</summary>
+    private static async Task WaitDisconnectNoticedAsync(IpcClient client, CancellationToken cancellationToken)
+    {
+        for (int i = 0; i < 50 && client.IsConnected; i++)
+        {
+            await Task.Delay(10, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     /// <summary>Leaves the bus. If this member is the broker, it stops hosting and another member takes over.</summary>
