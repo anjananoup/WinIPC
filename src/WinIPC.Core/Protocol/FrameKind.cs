@@ -45,7 +45,7 @@ internal enum FrameKind : byte
     StreamAbort = 59,
 
     // 64-71: handle passing (Windows). The sender offers a handle; the receiver pulls it, or asks the sender to push it
-    // after proving it may (docs/PROTOCOL.md §9).
+    // after proving it may (docs/PROTOCOL.md §11).
     HandleOffer = 64,
     HandleOfferResult = 65,
     HandlePush = 66,

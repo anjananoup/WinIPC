@@ -427,7 +427,7 @@ completed: file =>   // ReceivedFile { Path, Size, Sha256, Sender, Duration }
 |---|---|---|
 | 1 | **Action registry and implicit routing** *(v2, done: §9.6)* | Like Android's implicit intents: apps register which actions they handle, and a client sends to an action without knowing the host |
 | 2 | **Activation** *(v2, done: §9.7)* | Start the target through URI protocol activation, a registered exe or a custom `IActivator`, and queue messages until it connects |
-| 3 | **Secure handle passing** *(v2)* | Send file, event or shared-memory handles with `DuplicateHandle` into a verified peer. This covers rare zero-copy needs without a shared-memory transport. |
+| 3 | **Secure handle passing** *(v2, done: §9.8)* | Send file, event or shared-memory handles with `DuplicateHandle` into a verified peer. This covers rare zero-copy needs without a shared-memory transport. |
 | 4 | **Peer validation hooks** | `OnPeerConnecting(PeerIdentity) → Accept/Reject` |
 | 5 | **Security audit sink** | `ISecurityAuditSink`, kept apart from debug logging |
 | 6 | **Logging** | `IIpcLogger` with event IDs and payload redaction by default, plus an MEL adapter |
@@ -557,6 +557,33 @@ Hosts set it with `IpcAdvertiseOptions.Activation`, usually together with `KeepA
 - Refuses per-user entries in a privileged process (elevated, above medium integrity, or SYSTEM, LocalService or NetworkService), unless `allowPerUserEntries: true` is passed. Otherwise any program of the user could get code run with those rights.
 
 Started apps are checked like any other host before anything is sent. Log IDs 10004–10005.
+
+### 9.8 Secure handle passing (v2)
+
+`IpcHandles` (WinIPC.Windows) passes a file, shared memory (`IpcSharedMemory`), event, mutex or semaphore to the peer of a named-pipe session:
+
+```csharp
+// Receiver (host here): accept files, from peers granted "files".
+options.Security.AcceptedHandles = IpcHandleKinds.File;
+options.Security.HandlePermission = "files";
+host.Requests.Handle("file.size", IpcSerializers.Int64, IpcSerializers.Int64, (token, ctx) =>
+{
+    using SafeFileHandle file = ctx.Session.TakeFile(token);
+    using var stream = new FileStream(file, FileAccess.Read);
+    return stream.Length;
+});
+
+// Sender: share read-only, then send the token in an ordinary message.
+long token = (await client.ShareFileAsync(stream.SafeFileHandle, FileAccess.Read)).GetValueOrThrow();
+long size = (await client.Requests.SendAsync("file.size", token, IpcSerializers.Int64, IpcSerializers.Int64)).GetValueOrThrow();
+```
+
+- **The library moves the handle, not the app.** `Share…Async` sends an offer; the handle is in the receiver's table before the call returns. Messages carry only tokens, never handle values, so a peer can't make the receiver use one of its own handles, and a token works only on the session it arrived on.
+- **Who duplicates.** The receiver pulls the handle out of the sender when Windows lets it open the sender with `PROCESS_DUP_HANDLE` (same user and integrity, or a more privileged receiver such as a service). Otherwise a more privileged sender pushes it, after proving the right by signalling an unnamed event in the receiver (PROTOCOL.md §11). Between processes that can't open each other, sharing fails with `HandleTransferFailed`.
+- **Least access.** The receiver gets exactly the access chosen: `FileAccess` for files, read-only or writable for shared memory, wait-only or also signal/release for events and semaphores. The receiver checks the object type, the exact access, `FILE_TYPE_DISK` for files and the section size.
+- **Off by default.** `Security.AcceptedHandles` is `None`; `HandlePermission` adds a permission check. `MaxPendingHandles` (16) and `PendingHandleTimeout` (30 s) bound what a peer can park in the receiver; untaken handles are closed then, and when the session ends.
+- **Shared memory** is an unnamed page-file section (`IpcSharedMemory.Create(size)`), reachable only through handles you pass. `Map(writable)` gives a view with a pointer, spans and a stream.
+- New: `IpcHandleKinds`, `IpcSerializers.Int64`, error codes 20–23, log IDs 11000–11003. The in-memory transport refuses offers.
 
 ## 10. Frame format (v1)
 

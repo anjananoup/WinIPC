@@ -13,7 +13,7 @@ using static WinIPC.Windows.Interop.HandleNativeMethods;
 namespace WinIPC.Windows.Handles;
 
 /// <summary>
-/// Handle passing for one named-pipe connection (docs/PROTOCOL.md §9, docs/SECURITY.md "Handle passing").
+/// Handle passing for one named-pipe connection (docs/PROTOCOL.md §11, docs/SECURITY.md "Handle passing").
 /// </summary>
 /// <remarks>
 /// <para>Sending: the sender makes a copy of the handle with exactly the access it shares and offers that copy's value.
@@ -132,6 +132,12 @@ internal sealed class HandleExchange : IDisposable
                 return Store(session, owned, kind, size, pulled: true) is long token
                     ? Success(Pulled, token)
                     : ResultCodec.EncodeFailure(IpcStatus.Disconnected, IpcErrorCodes.None, "The session is closing.");
+            }
+
+            if (sender is not null)
+            {
+                // The sender's process could be opened, so the value itself is wrong (not a handle the sender holds).
+                return Refuse(session, IpcStatus.Error, IpcErrorCodes.HandleRejected, $"The offered handle couldn't be duplicated (error {Marshal.GetLastWin32Error()}).");
             }
         }
 

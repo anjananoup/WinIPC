@@ -27,6 +27,7 @@ Release candidate for 1.0. **All v1 phases (0–7) are done**:
 - **Events:** topics with per-topic access, sticky values, slow-consumer policies and rate limits.
 - **File transfer:** a separate stream connection, 2 MB chunks, flow control, SHA-256 verification, safe file names, overwrite policies, resume.
 - **Adapters:** System.Text.Json (source-generated), Protobuf and Microsoft.Extensions.Logging.
+- **Handle passing:** files, shared memory, events, mutexes and semaphores passed to the peer with least access, verified on arrival, off by default (`IpcHandles`, `IpcSharedMemory`).
 - **Implicit routing:** hosts advertise actions in a registry (the Windows registry, per user or machine-wide), and `IpcActionRouter` sends to an action without knowing the endpoint.
 - **Hardening:** fuzzing in CI, benchmarks, a wire protocol spec and a security review.
 
@@ -121,6 +122,28 @@ IpcResult<string> result = await router.SendAsync("com.contoso.print", "report.p
 ```
 
 Apps that aren't running, aren't trusted, or have no handler are skipped. `SendCommandToAllAsync` reaches every registered app. To start an app that isn't running, the host registers an activation (`o.Activation = IpcActivation.Executable(Environment.ProcessPath!, "--background")` with `o.KeepAfterStop = true`) and the router gets `Activator = WindowsActivator.Default`. See docs/DESIGN.md §9.6–9.7.
+
+### Passing handles
+
+A named-pipe session can pass a file, shared memory, an event, a mutex or a semaphore to its peer. The receiver opts in, and the message carries only a token:
+
+```csharp
+// Host: accept files from clients.
+var host = new IpcHostBuilder("contoso.viewer").UseNamedPipes()
+    .Configure(o => o.Security.AcceptedHandles = IpcHandleKinds.File).Build();
+host.Requests.Handle("file.size", IpcSerializers.Int64, IpcSerializers.Int64, (token, ctx) =>
+{
+    using SafeFileHandle file = ctx.Session.TakeFile(token);
+    using var stream = new FileStream(file, FileAccess.Read);
+    return stream.Length;
+});
+
+// Client: share a file read-only and send its token.
+long token = (await client.ShareFileAsync(log.SafeFileHandle, FileAccess.Read)).GetValueOrThrow();
+long size = (await client.Requests.SendAsync("file.size", token, IpcSerializers.Int64, IpcSerializers.Int64)).GetValueOrThrow();
+```
+
+See docs/DESIGN.md §9.8 and docs/SECURITY.md §4 for who can pass handles to whom and the risks.
 
 ## Build and test
 
