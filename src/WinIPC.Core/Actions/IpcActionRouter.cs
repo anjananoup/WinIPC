@@ -382,14 +382,25 @@ public sealed class IpcActionRouter : IDisposable
             }
         }
 
-        // One caller at a time per endpoint, so concurrent calls connect, and start the app, once.
+        // One caller at a time per endpoint, so concurrent calls connect, and start the app, once. A caller that waited
+        // while another one failed doesn't try again: it would only wait out the same timeout.
+        int failuresBefore = Volatile.Read(ref activate ? ref connection.ActivationFailures : ref connection.Failures);
         await connection.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        bool failed = false;
         try
         {
             if (connection.Client is { IsConnected: true } connected)
             {
                 return connected;
             }
+
+            if (Volatile.Read(ref activate ? ref connection.ActivationFailures : ref connection.Failures) != failuresBefore)
+            {
+                Skipped(candidate.Action, candidate, activate ? "starting it just failed for another call" : "it just failed for another call", failures);
+                return null;
+            }
+
+            failed = true; // until a client connects
 
             connection.Client?.Dispose();
             connection.Client = null;
@@ -429,6 +440,7 @@ public sealed class IpcActionRouter : IDisposable
                         connection.Client = client;
                     }
 
+                    failed = false;
                     return client;
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
@@ -467,6 +479,11 @@ public sealed class IpcActionRouter : IDisposable
         }
         finally
         {
+            if (failed && !cancellationToken.IsCancellationRequested)
+            {
+                Interlocked.Increment(ref activate ? ref connection.ActivationFailures : ref connection.Failures);
+            }
+
             connection.Gate.Release();
         }
     }
@@ -508,6 +525,11 @@ public sealed class IpcActionRouter : IDisposable
 
     private sealed class Connection : IDisposable
     {
+#pragma warning disable SA1401 // Fields, so callers can pass them by reference to Interlocked and Volatile.
+        public int Failures;
+        public int ActivationFailures;
+#pragma warning restore SA1401
+
         public SemaphoreSlim Gate { get; } = new(1, 1);
 
         public IpcClient? Client { get; set; }

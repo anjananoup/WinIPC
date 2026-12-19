@@ -121,8 +121,11 @@ public sealed class ActivationTests : IDisposable
         var activator = new FakeActivator(this, startDelay: TimeSpan.FromMilliseconds(300));
         using IpcActionRouter router = NewRouter(activator);
 
-        // Several callers at once: the app is started once, and every message arrives.
+        // Several callers at once: the app is started once, every message arrives, and callers don't each wait out the
+        // candidate timeout (1 s) of the app that isn't running yet.
+        var clock = System.Diagnostics.Stopwatch.StartNew();
         IpcResult<string>[] results = await Task.WhenAll(Enumerable.Range(0, 5).Select(i => router.SendAsync(Print, "doc" + i, Str, Str)));
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(4), clock.Elapsed.ToString());
         Assert.Equal(Enumerable.Range(0, 5).Select(i => "printer:doc" + i), results.Select(r => r.Value));
         Assert.Equal(1, activator.Calls);
         Assert.True(_log.Has(IpcEventIds.ActionAppActivated));
