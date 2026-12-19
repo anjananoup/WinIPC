@@ -30,7 +30,7 @@ The work queue after 1.0.0-rc.2. A scheduled task checks this file every 5 hours
 11. [x] **Action registry and implicit routing.** (#25) Resolve an action to a host without the caller naming the endpoint.
 12. [x] **Activation.** (#26) Start the target when it isn't running (URI scheme, registered executable, or a custom `IActivator`).
 13. [x] **Secure handle passing.** (#27) Send a Windows handle (file, section, event) to the peer by duplicating it into the peer's process, with permission checks.
-14. [~] **Broker mode.** Broadcast between apps without a dedicated host process.
+14. [x] **Broker mode.** (#28) Broadcast between apps without a dedicated host process.
 15. [ ] **Client process hardening helper.** Opt-in mitigations for client processes (DLL search order, process mitigation policies).
 
 ## Wrap-up
