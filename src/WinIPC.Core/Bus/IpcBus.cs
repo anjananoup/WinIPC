@@ -63,6 +63,8 @@ public sealed class IpcBusOptions
 /// second) wait up to <see cref="IpcBusOptions.PublishWaitTimeout"/> for a connection, and events in flight when the broker
 /// exits are lost. Members also receive their own events when they subscribe to the topic. Sticky topics start empty on a
 /// new broker.</para>
+/// <para><b>Failover</b> happens when the broker's process exits or disposes its bus. A broker that hangs keeps the
+/// election, so members lose their connection (keep-alive) and keep retrying the same broker until it recovers or exits.</para>
 /// <para><b>Topics</b> must be declared with <see cref="Topic"/> by every member, the same way: whichever member becomes the
 /// broker declares them on its host. By default any member may publish and subscribe.</para>
 /// <para><b>Security:</b> the broker is whichever process wins the election, so treat the broker like any host: members
@@ -277,7 +279,7 @@ public sealed class IpcBus : IDisposable
 
             _isBroker = true;
             _logger.Write(IpcLogLevel.Information, IpcEventIds.BusBrokerElected, $"Bus '{Name}': this process is now the broker.");
-            BrokerChanged?.Invoke(this, true);
+            RaiseBrokerChanged(true);
             await DelayAsync(Timeout.InfiniteTimeSpan, stop).ConfigureAwait(false);
         }
         finally
@@ -288,8 +290,23 @@ public sealed class IpcBus : IDisposable
                 host.Dispose();
                 _isBroker = false;
                 _logger.Write(IpcLogLevel.Information, IpcEventIds.BusBrokerStepDown, $"Bus '{Name}': this process stopped being the broker.");
-                BrokerChanged?.Invoke(this, false);
+                RaiseBrokerChanged(false);
             }
+        }
+    }
+
+    /// <summary>Raises <see cref="BrokerChanged"/>. A handler that throws is logged; it must not end the election loop.</summary>
+    private void RaiseBrokerChanged(bool isBroker)
+    {
+        try
+        {
+            BrokerChanged?.Invoke(this, isBroker);
+        }
+#pragma warning disable CA1031 // App code: log and carry on.
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            _logger.Write(IpcLogLevel.Error, IpcEventIds.BusBrokerUnavailable, $"Bus '{Name}': a BrokerChanged handler threw: {ex.Message}");
         }
     }
 

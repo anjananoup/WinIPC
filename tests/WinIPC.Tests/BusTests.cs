@@ -118,6 +118,22 @@ public sealed class BusTests : IDisposable
     }
 
     [Fact]
+    public async Task A_throwing_BrokerChanged_handler_doesnt_stop_the_election()
+    {
+        string name = NewName();
+        IpcBus a = Member(name), b = Member(name);
+        a.BrokerChanged += (_, _) => throw new InvalidOperationException("app bug");
+        b.BrokerChanged += (_, _) => throw new InvalidOperationException("app bug");
+        await StartAllAsync(a);
+        Assert.True(a.IsBroker);
+        await StartAllAsync(b);
+
+        a.Dispose();
+        Assert.True(await TaskTestExtensions.EventuallyAsync(() => b.IsBroker && b.IsConnected, 10000));
+        Assert.True((await b.PublishAsync("news", "still here", Str, requireAck: true)).IsSuccess);
+    }
+
+    [Fact]
     public async Task Publishing_to_an_undeclared_topic_is_denied()
     {
         IpcBus a = Member(NewName());
