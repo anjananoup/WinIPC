@@ -102,6 +102,93 @@ public class CngAesGcmTests
         Assert.Equal(IpcMessageIntegrity.AesGcm, ((IpcSession)host.Sessions.Single()).Integrity);
     }
 
+    [WindowsFact]
+    public void Cng_encryption_is_available_and_registered_where_needed()
+    {
+        Assert.True(CngAesGcm.EncryptionAvailable);
+        _ = new NamedPipeTransport();
+        Assert.True(FrameMac.EncryptionSupported);
+    }
+
+    [WindowsFact]
+    public void Cng_ciphers_decrypt_each_other_and_refuse_changed_bytes()
+    {
+        byte[] k1 = Bytes(32, 5);
+        byte[] k2 = Bytes(32, 6);
+        using FrameMac sender = CngAesGcm.CreateCipher(k1, k2);
+        using FrameMac receiver = CngAesGcm.CreateCipher(k2, k1);
+        byte[] action = FrameCodec.EncodeAction("secret");
+        foreach (int length in new[] { 0, 1, 100, 70_000 })
+        {
+            byte[] payload = Bytes(length, length);
+            byte[] plain = FrameCodec.Encode(FrameKind.Request, FrameFlags.None, 9, 7, 0, action, payload);
+            byte[] frame = FrameCodec.Encode(FrameKind.Request, FrameFlags.None, 9, 7, 0, action, payload, sender);
+            int frameLength = frame.Length - FrameMac.TagSize;
+            Assert.NotEqual(plain, frame.AsSpan(0, frameLength).ToArray());
+
+            byte[] header = frame.AsSpan(0, FrameCodec.HeaderSize).ToArray();
+            byte[] actionPart = frame.AsSpan(FrameCodec.HeaderSize, action.Length).ToArray();
+            byte[] payloadPart = frame.AsSpan(FrameCodec.HeaderSize + action.Length, length).ToArray();
+            Assert.True(receiver.Verify(header, actionPart, payloadPart, length, frame.AsSpan(frameLength).ToArray()));
+            Assert.Equal(payload, payloadPart);
+
+            byte[] contiguous = (byte[])frame.Clone();
+            Assert.True(receiver.VerifyContiguous(contiguous, 0, frameLength));
+            Assert.Equal(plain, contiguous.AsSpan(0, frameLength).ToArray());
+
+            for (int i = 0; i < frame.Length; i += Math.Max(1, frame.Length / 97))
+            {
+                byte[] bad = (byte[])frame.Clone();
+                bad[i] ^= 0x20;
+                Assert.False(receiver.VerifyContiguous(bad, 0, frameLength));
+            }
+        }
+    }
+
+#if NET
+    [WindowsFact]
+    public void Cng_and_the_net8_build_encrypt_and_agree_on_keys_alike()
+    {
+        byte[] k1 = Bytes(32, 7);
+        byte[] k2 = Bytes(32, 8);
+        using FrameMac cng = CngAesGcm.CreateCipher(k1, k2);
+        using FrameMac managed = new GcmFrameCipher(k2, k1);
+        byte[] action = FrameCodec.EncodeAction("prices");
+        foreach (int length in new[] { 0, 1, 31, 4096, 300_000 })
+        {
+            byte[] payload = Bytes(length, length + 1);
+            byte[] fromCng = FrameCodec.Encode(FrameKind.Event, FrameFlags.None, length + 1, 0, 0, action, payload, cng);
+            Assert.True(managed.VerifyContiguous(fromCng, 0, fromCng.Length - FrameMac.TagSize));
+            byte[] fromManaged = FrameCodec.Encode(FrameKind.Event, FrameFlags.None, length + 2, 0, 0, action, payload, managed);
+            Assert.True(cng.VerifyContiguous(fromManaged, 0, fromManaged.Length - FrameMac.TagSize));
+        }
+
+        using KeyAgreement cngKey = CngAesGcm.CreateKeyAgreement();
+        using KeyAgreement managedKey = new EcdhKeyAgreement();
+        Assert.Equal(cngKey.DeriveSecret(managedKey.PublicKey), managedKey.DeriveSecret(cngKey.PublicKey));
+    }
+#endif
+
+    [WindowsFact]
+    public async Task Named_pipe_sessions_encrypt_on_every_build()
+    {
+        string name = "winipc-test-" + Guid.NewGuid().ToString("N");
+        using IpcHost host = new IpcHostBuilder(name).UseNamedPipes().Configure(o => o.Security.Encryption = IpcEncryption.Required).Build();
+        host.Requests.Handle("echo", IpcSerializers.Bytes, IpcSerializers.Bytes, (byte[] body, IpcRequestContext _) => body);
+        await host.StartAsync();
+        using IpcClient client = new IpcClientBuilder(name).UseNamedPipes().Configure(o => o.Security.Encryption = IpcEncryption.Required).Build();
+        await client.ConnectAsync();
+        foreach (int size in new[] { 10, 200_000 })
+        {
+            byte[] body = Bytes(size, size);
+            IpcResult<byte[]> echoed = await client.Requests.SendAsync("echo", body, IpcSerializers.Bytes, IpcSerializers.Bytes);
+            Assert.Equal(body, echoed.Value);
+        }
+
+        Assert.True(((IpcSession)client.Session!).Encrypted);
+        Assert.True(((IpcSession)host.Sessions.Single()).Encrypted);
+    }
+
     private static byte[] Bytes(int length, int seed)
     {
         var bytes = new byte[length];

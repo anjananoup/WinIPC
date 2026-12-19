@@ -23,7 +23,8 @@ public enum IpcHandshakeMode : byte
 /// </summary>
 /// <remarks>
 /// <b>Recommendation:</b> keep <see cref="Auto"/>. Force <see cref="Hmac"/> only if a policy requires a specific
-/// algorithm, and <see cref="AesGcm"/> only if you'd rather fail than use HMAC. None of these encrypt payloads.
+/// algorithm, and <see cref="AesGcm"/> only if you'd rather fail than use HMAC. None of these encrypt payloads; see
+/// <see cref="IpcEncryption"/> for that.
 /// </remarks>
 public enum IpcMessageIntegrity : byte
 {
@@ -51,6 +52,50 @@ public enum IpcMessageIntegrity : byte
     /// <see cref="Hmac"/> or <see cref="AesGcm"/>, and to older WinIPC versions that only know <see cref="Hmac"/>.
     /// </summary>
     Auto = 3,
+}
+
+/// <summary>
+/// Whether frame contents are encrypted after the handshake. Encryption uses AES-256-GCM with per-session,
+/// per-direction keys, and replaces the frame tag: the same 16 bytes then both authenticate and decrypt the frame.
+/// </summary>
+/// <remarks>
+/// <para><b>What is encrypted:</b> the action name (or event topic) and the payload of every frame after the handshake,
+/// on the session and on its stream connections (file transfers). The frame header stays readable, so the frame's kind,
+/// sizes, sequence number and timing are visible to whoever can read the connection.</para>
+/// <para><b>What it protects against:</b> a process that can read the connection's bytes without holding the session key:
+/// one that duplicated the connection handle, a tool that captures pipe traffic, or memory dumps of buffers inside the
+/// pipe. It doesn't hide anything from the peer itself, from an administrator who can read either process's memory, or
+/// from a peer that knows the session key (with <see cref="IpcHandshakeMode.OsIdentity"/>, the key comes from the
+/// handshake bytes plus the host's secret, so only the two ends know it).</para>
+/// <para><b>Cost:</b> AES-GCM runs at several GB/s per core with AES instructions. Large messages are copied once more on
+/// each side (frames can't be encrypted inside a buffer the caller still owns), so a 1 MB message takes somewhat longer
+/// than with <see cref="IpcMessageIntegrity.AesGcm"/> alone. Small messages cost about the same.</para>
+/// <para><b>Availability:</b> the .NET 8 build with a CPU that has AES instructions, and the netstandard2.0 build on
+/// Windows through CNG once the named-pipe transport has been created, as for <see cref="IpcMessageIntegrity.AesGcm"/>.
+/// Encryption needs <see cref="IpcSecurityOptions.MessageIntegrity"/> set to <see cref="IpcMessageIntegrity.Auto"/> or
+/// <see cref="IpcMessageIntegrity.AesGcm"/>.</para>
+/// </remarks>
+public enum IpcEncryption : byte
+{
+    /// <summary>
+    /// Default. Frames aren't encrypted. Connects to peers set to <see cref="Off"/> or <see cref="Preferred"/>; a peer set
+    /// to <see cref="Required"/> refuses the connection. Same behaviour as WinIPC versions without encryption.
+    /// </summary>
+    Off = 0,
+
+    /// <summary>
+    /// Encrypt when the peer allows it and both sides can; otherwise connect without encryption. Use it to roll
+    /// encryption out gradually, before switching to <see cref="Required"/>. <b>Risk:</b> it accepts unencrypted
+    /// sessions, so on its own it doesn't guarantee confidentiality.
+    /// </summary>
+    Preferred = 1,
+
+    /// <summary>
+    /// Every session is encrypted; a peer that can't or won't encrypt (including WinIPC versions without encryption) is
+    /// refused with <see cref="IpcSecurityMismatchException"/>. Setting it where AES-GCM isn't available throws
+    /// <see cref="PlatformNotSupportedException"/> from <c>Build()</c>.
+    /// </summary>
+    Required = 2,
 }
 
 /// <summary>The handshake mode and the material it needs. Immutable.</summary>

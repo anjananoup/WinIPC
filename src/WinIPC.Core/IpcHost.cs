@@ -250,7 +250,7 @@ public sealed class IpcHost : IDisposable
                 }
             }
 
-            _logger.Write(IpcLogLevel.Information, IpcEventIds.PeerConnected, $"Session {session.Id}: {session.Peer} connected ('{session.PeerAppName}').");
+            _logger.Write(IpcLogLevel.Information, IpcEventIds.PeerConnected, $"Session {session.Id}: {session.Peer} connected ('{session.PeerAppName}', {session.Protection}).");
             Raise(PeerConnected, new IpcSessionEventArgs(session));
         }
         finally

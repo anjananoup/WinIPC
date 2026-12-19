@@ -51,9 +51,29 @@ public sealed class IpcSecurityOptions
     /// <para><b>Risks of <see cref="IpcMessageIntegrity.None"/>:</b> a process that holds a duplicate of the connection
     /// handle can inject, change, replay or drop frames, and stolen handles stay usable after the peer exits.</para>
     /// <para><b>Recommendation:</b> keep <see cref="IpcMessageIntegrity.Auto"/>. It costs well under a microsecond per
-    /// small frame. Integrity is not encryption: frames are readable by anyone who can read the pipe.</para>
+    /// small frame. Integrity is not encryption: frames are readable by anyone who can read the pipe, unless
+    /// <see cref="Encryption"/> is on.</para>
     /// </remarks>
     public IpcMessageIntegrity MessageIntegrity { get; set; } = IpcMessageIntegrity.Auto;
+
+    /// <summary>
+    /// Whether frame contents (action names and payloads) are encrypted. Default <see cref="IpcEncryption.Off"/>. See
+    /// <see cref="IpcEncryption"/> for what is protected and which settings connect to which.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>Behaviour:</b> agreed during the handshake, which can't be tampered with without breaking the session key.
+    /// <see cref="IpcEncryption.Preferred"/> on one side and <see cref="IpcEncryption.Off"/> on the other connects
+    /// unencrypted; <see cref="IpcEncryption.Required"/> on either side refuses a session that wouldn't be encrypted.</para>
+    /// <para><b>Risks of <see cref="IpcEncryption.Off"/>:</b> with the default integrity, nobody can change frames, but a
+    /// process that can read the connection (a duplicated handle, a capture tool running with enough rights) can read them.
+    /// Pipe access and peer rules decide who can open the connection in the first place.</para>
+    /// <para><b>Recommendation:</b> keep <see cref="IpcEncryption.Off"/> for most local IPC: only the two ends and
+    /// highly privileged processes can see a properly secured pipe. Use <see cref="IpcEncryption.Required"/> on both sides
+    /// when messages carry secrets (passwords, tokens, keys, personal data) or a policy demands encryption in transit, and
+    /// <see cref="IpcEncryption.Preferred"/> while upgrading peers. Needs <see cref="MessageIntegrity"/>
+    /// <see cref="IpcMessageIntegrity.Auto"/> or <see cref="IpcMessageIntegrity.AesGcm"/>.</para>
+    /// </remarks>
+    public IpcEncryption Encryption { get; set; } = IpcEncryption.Off;
 
     /// <summary>
     /// Close the session when frames keep arriving after the peer's process exited, which means another process holds its
@@ -146,6 +166,21 @@ public sealed class IpcSecurityOptions
         if (MessageIntegrity == IpcMessageIntegrity.AesGcm && !Protocol.FrameMac.AesGcmSupported)
         {
             throw new PlatformNotSupportedException("Security.MessageIntegrity AesGcm needs the .NET 8 build of WinIPC with a CPU that has AES instructions, or, on .NET Framework, the named-pipe transport from WinIPC.Windows (which provides it through Windows CNG). Use Auto to fall back to Hmac.");
+        }
+
+        if (Encryption is not (IpcEncryption.Off or IpcEncryption.Preferred or IpcEncryption.Required))
+        {
+            throw new ArgumentException("Security.Encryption is not a known value.");
+        }
+
+        if (Encryption != IpcEncryption.Off && MessageIntegrity is not (IpcMessageIntegrity.Auto or IpcMessageIntegrity.AesGcm))
+        {
+            throw new ArgumentException($"Security.Encryption {Encryption} uses AES-GCM, so Security.MessageIntegrity must be Auto or AesGcm, not {MessageIntegrity}.");
+        }
+
+        if (Encryption == IpcEncryption.Required && !Protocol.FrameMac.EncryptionSupported)
+        {
+            throw new PlatformNotSupportedException("Security.Encryption Required needs AES-GCM: the .NET 8 build of WinIPC with a CPU that has AES instructions, or, on .NET Framework, the named-pipe transport from WinIPC.Windows (which provides it through Windows CNG). Use Preferred to connect unencrypted where it isn't available.");
         }
 
         if (PeerExitGracePeriod < TimeSpan.Zero || PeerExitGracePeriod > TimeSpan.FromMinutes(1))

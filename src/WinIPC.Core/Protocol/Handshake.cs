@@ -9,9 +9,11 @@ namespace WinIPC.Protocol;
 /// <code>
 /// Hello      C→H  [version:1][maxMessageSize:4][features:4][mode:1][integrity:1][clientNonce:32][textLen:2][appName]
 /// HelloAck   H→C  [status:1][maxMessageSize:4][features:4][mode:1][integrity:1][hostNonce:32][authLen:2][hostProof][textLen:2][appName or reason]
-/// HelloProof C→H  [authLen:2][clientProof]
-/// HelloDone  H→C  [status:1][secretLen:2][hostSecret][textLen:2][reason]
+/// HelloProof C→H  [authLen:2][clientProof]                                   + [keyLen:2][clientKey] when encrypted
+/// HelloDone  H→C  [status:1][secretLen:2][hostSecret][textLen:2][reason]    + [keyLen:2][hostKey] when accepted and encrypted
 /// </code>
+/// "Encrypted" means the HelloAck carries the encryption feature bit; only then do the two extensions appear, so peers
+/// that predate encryption never see them. The keys are P-256 public keys (<see cref="KeyAgreement"/>).
 /// </summary>
 internal static class Handshake
 {
@@ -65,29 +67,51 @@ internal static class Handshake
         return m;
     }
 
-    public static byte[] EncodeProof(byte[] auth) => new Writer().Blob(auth).ToArray();
+    public static byte[] EncodeProof(byte[] auth, byte[]? key = null)
+    {
+        Writer w = new Writer().Blob(auth);
+        return (key is null ? w : w.Blob(key)).ToArray();
+    }
 
-    public static byte[] DecodeProof(byte[] payload)
+    public static byte[] DecodeProof(byte[] payload) => DecodeProof(payload, encrypted: false).Auth;
+
+    /// <summary>Decodes HelloProof; an encrypted session's carries the client's key-agreement public key.</summary>
+    public static (byte[] Auth, byte[]? Key) DecodeProof(byte[] payload, bool encrypted)
     {
         var r = new Reader(payload, FrameKind.HelloProof);
         byte[] auth = r.Blob();
+        byte[]? key = encrypted ? r.Blob() : null;
         r.End();
-        return auth;
+        return (auth, key);
     }
 
-    public static byte[] EncodeDone(byte status, byte[] secret, string text) => new Writer().Byte(status).Blob(secret).Text(text).ToArray();
+    public static byte[] EncodeDone(byte status, byte[] secret, string text, byte[]? key = null)
+    {
+        Writer w = new Writer().Byte(status).Blob(secret).Text(text);
+        return (key is null ? w : w.Blob(key)).ToArray();
+    }
 
     public static (byte Status, byte[] Secret, string Text) DecodeDone(byte[] payload)
     {
+        (byte status, byte[] secret, string text, _) = DecodeDone(payload, encrypted: false);
+        return (status, secret, text);
+    }
+
+    /// <summary>Decodes HelloDone; an accepted, encrypted session's carries the host's key-agreement public key.</summary>
+    public static (byte Status, byte[] Secret, string Text, byte[]? Key) DecodeDone(byte[] payload, bool encrypted)
+    {
         var r = new Reader(payload, FrameKind.HelloDone);
-        (byte, byte[], string) result = (r.Byte(), r.Blob(), r.Text());
+        byte status = r.Byte();
+        byte[] secret = r.Blob();
+        string text = r.Text();
+        byte[]? key = encrypted && status == Accepted ? r.Blob() : null;
         r.End();
-        if (result.Item1 == Accepted && result.Item2.Length != SecretSize)
+        if (status == Accepted && secret.Length != SecretSize)
         {
             throw new IpcProtocolViolationException("HelloDone carries a session secret of the wrong size.");
         }
 
-        return result;
+        return (status, secret, text, key);
     }
 
     private static void CheckMaxMessageSize(int value, FrameKind kind)

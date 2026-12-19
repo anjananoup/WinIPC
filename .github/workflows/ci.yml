@@ -44,6 +44,7 @@ jobs:
           if (-not ($output -match 'command acknowledged: Success')) { throw "The command was not acknowledged." }
           if (-not ($output -match '\[client\] sum: 10')) { throw "The JSON request did not round-trip." }
           if (-not ($output -match 'typed contract: hello, Ada, total 11')) { throw "The generated contract client did not round-trip." }
+          if (-not ($output -match 'AesGcm, encrypted')) { throw "The session was not encrypted." }
 
       - name: Benchmarks over named pipes (indicative; shared CI runner)
         run: dotnet run --project benchmarks/WinIPC.Benchmarks -c Release --no-build -- all --pipes --size 1GB
@@ -53,6 +54,14 @@ jobs:
 
       - name: Latency with IpcPayload (pooled buffers, no copies)
         run: dotnet run --project benchmarks/WinIPC.Benchmarks -c Release --no-build -- latency --pipes --payload
+
+      - name: Latency with encryption (indicative)
+        run: dotnet run --project benchmarks/WinIPC.Benchmarks -c Release --no-build -- latency --pipes --encrypt
+
+      - name: Throughput and transfer with encryption (indicative)
+        run: |
+          dotnet run --project benchmarks/WinIPC.Benchmarks -c Release --no-build -- throughput --pipes --encrypt
+          dotnet run --project benchmarks/WinIPC.Benchmarks -c Release --no-build -- transfer --pipes --encrypt --size 1GB
 
       - name: Frame tag cost by algorithm
         run: dotnet run --project benchmarks/WinIPC.Benchmarks -c Release --no-build -- crypto
@@ -132,3 +141,4 @@ jobs:
           echo "$output" | grep -q 'command acknowledged: Success'
           echo "$output" | grep -q '\[client\] sum: 10'
           echo "$output" | grep -q 'typed contract: hello, Ada, total 11'
+          echo "$output" | grep -q 'AesGcm, encrypted'

@@ -93,13 +93,16 @@ The four handshake frames use the primary connection, have no action and no tag,
 ```
 Hello      C→H  [version:1][maxMessageSize:i32][features:i32][mode:1][integrity:1][clientNonce:32][textLen:u16][client app name]
 HelloAck   H→C  [status:1][maxMessageSize:i32][features:i32][mode:1][integrity:1][hostNonce:32][authLen:u16][hostProof][textLen:u16][host app name, or reason]
-HelloProof C→H  [authLen:u16][clientProof]
-HelloDone  H→C  [status:1][secretLen:u16][hostSecret][textLen:u16][reason]
+HelloProof C→H  [authLen:u16][clientProof]                                  + [keyLen:u16][clientKey]  (encrypted sessions)
+HelloDone  H→C  [status:1][secretLen:u16][hostSecret][textLen:u16][reason]   + [keyLen:u16][hostKey]    (accepted, encrypted sessions)
 ```
 
 - `status`: 0 rejected, 1 accepted, 2 rejected because the security settings don't match. A rejected HelloAck ends the handshake, and its text is the reason.
 - `maxMessageSize` is the largest payload the announcing side accepts; it must be at least 1024. A sender never sends a message larger than its peer announced, and refuses it locally instead.
-- `features` is a bit set. Bit 0 (`0x1`, AES-GCM) means the sender can use AES-GCM frame tags and, in Hello, that the client accepts them. Receivers ignore unknown bits, which are reserved for additions that don't break compatibility.
+- `features` is a bit set. Receivers ignore unknown bits, which are reserved for additions that don't break compatibility.
+  - Bit 0 (`0x1`, AES-GCM): the sender can use AES-GCM frame tags and, in Hello, the client accepts them.
+  - Bit 1 (`0x2`, encryption): in Hello, the client allows encryption (setting `Preferred` or `Required`) and can do it; it is only set together with bit 0. In HelloAck, the host chose to encrypt the session (§5.1); `integrity` is then 2.
+  - Bit 2 (`0x4`, encryption required): in Hello, the client refuses a session that isn't encrypted. It lets the host answer status 2 with a reason instead of the client failing later.
 - `mode` is `IpcHandshakeMode`: 1 OS identity, 2 parent-child, 3 pre-shared key, 4 custom. It must match the host's, or the host answers status 2.
 - `integrity` is 0 none, 1 HMAC-SHA256 or 2 AES-GCM. In Hello it is what the client offers; in an accepted HelloAck it is what both sides use from now on. A client set to `Auto` offers 1 with feature bit 0. The host picks:
 
@@ -111,7 +114,8 @@ HelloDone  H→C  [status:1][secretLen:u16][hostSecret][textLen:u16][reason]
   | Auto | status 2 | 1 | 2 if the host supports it, else 1 | 2 if the host supports it, else status 2 |
 
   The client checks the answer against its own setting (`Auto` accepts 1 or 2, the others only themselves) and fails with a settings mismatch otherwise. Integrity 0 is never chosen unless both sides set it. Hosts from before this table required an exact match and ignore `features`, so an `Auto` client still connects to them over HMAC.
-- Text fields are at most 256 bytes, and auth blobs at most 4096 bytes. A payload with trailing bytes is rejected.
+- **Encryption.** The host encrypts when the client set bit 1, the host's setting isn't `Off`, the chosen integrity is 2, and the host can encrypt. It answers status 2 when it requires encryption and won't get it, or when the client set bit 2 and the host won't encrypt. A client that receives bit 1 without having offered it, or with an integrity other than 2, closes the connection; a client that requires encryption and doesn't receive bit 1 (for example from a host that predates encryption) fails with a settings mismatch. Only when HelloAck carries bit 1 do HelloProof and HelloDone carry the key fields above, so peers that predate encryption never see them.
+- Text fields are at most 256 bytes, and auth blobs (including the key fields) at most 4096 bytes. A payload with trailing bytes is rejected.
 - The nonces are 32 random bytes each. On acceptance, `hostSecret` is 32 random bytes.
 
 **Proofs.** All MACs are HMAC-SHA256, written as `HMAC(key, label ‖ parts…)`. The labels are ASCII strings.
@@ -132,7 +136,15 @@ clientToHost = HMAC(sessionKey, "WinIPC/1 client to host")
 hostToClient = HMAC(sessionKey, "WinIPC/1 host to client")
 ```
 
-`modeSecret` is `K` in modes 2 and 3, the authenticator's session secret in mode 4, and empty in mode 1. Because `K` goes into the key, a party without it can't derive the session key even if it read every handshake byte. In mode 1 the key is only as secret as the pipe (see SECURITY.md §3, known limit 2).
+`modeSecret` is `K` in modes 2 and 3, the authenticator's session secret in mode 4, and empty in mode 1. Because `K` goes into the key, a party without it can't derive the session key even if it read every handshake byte. In mode 1 the key is only as secret as the pipe (see SECURITY.md §3, known limit 2), unless the session is encrypted.
+
+**Key agreement (encrypted sessions).** `clientKey` and `hostKey` are fresh P-256 public keys, uncompressed: `04 ‖ X ‖ Y`, 65 bytes, big-endian coordinates. Each side checks that the other's key is a point on the curve (a malformed key ends the handshake) and computes `agreed = SHA256(X coordinate of the shared ECDH point, 32 bytes big-endian)`. The session key then also covers it:
+
+```
+sessionKey   = HMAC(hostSecret, "WinIPC/1 session key" ‖ transcript ‖ modeSecret ‖ agreed)
+```
+
+The host sends its key only after checking the client's. `agreed` never crosses the connection, so the session key can't be derived from the handshake bytes in any mode. A tampered key gives the two sides different session keys, and the first frame fails its tag.
 
 ## 5. Integrity
 
@@ -152,7 +164,20 @@ tag        = AES-256-GCM-Encrypt(gcmKey, nonce, plaintext = head, associatedData
 
 The ciphertext is thrown away; only the tag is sent. GCM's tag covers both the plaintext and the associated data, so it authenticates the whole frame. A sender never reuses a nonce under a key: keys are new for every session and stream connection, and the sequence number only grows. Splitting off the first payload byte lets a sender tag a payload that is a one-byte status followed by a body without copying the body.
 
-There are separate keys per direction, so a frame can't be reflected back to its sender. The sequence number lies inside the MACed header, so frames can't be replayed, reordered or dropped. Payloads are not encrypted; see SECURITY.md.
+There are separate keys per direction, so a frame can't be reflected back to its sender. The sequence number lies inside the MACed header, so frames can't be replayed, reordered or dropped. Payloads are not encrypted unless the session is (§5.1).
+
+### 5.1 Encryption
+
+When HelloAck carries feature bit 1, every frame after HelloDone, on the session and on its stream connections, is encrypted with AES-256-GCM instead of tagged:
+
+```
+cipherKey  = HMAC(directionKey, "WinIPC/1 aes-gcm cipher key")
+nonce      = 00 00 00 00 ‖ sequence (as above)
+action ‖ payload (as sent) = AES-256-GCM-Encrypt(cipherKey, nonce, plaintext = action ‖ payload, associatedData = header).ciphertext
+tag        = the same operation's 16-byte tag
+```
+
+The frame keeps its layout and size: header in clear, then the ciphertext in place of the action and payload, then the tag. The header (kind, flags, sequence, correlation ID, timeout, action and payload lengths) is authenticated but readable. The receiver checks the tag and decrypts before it interprets the action or payload. The cipher key differs from the AES-GCM MAC key, and the session only uses one of them, so a nonce is never reused under a key.
 
 ## 6. Shared payloads
 
