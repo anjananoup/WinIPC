@@ -1,6 +1,10 @@
 using System;
 using System.IO;
 using Microsoft.Win32.SafeHandles;
+using WinIPC.Protocol;
+using WinIPC.Sessions;
+using WinIPC.Windows.Handles;
+using WinIPC.Windows.Interop;
 using WinIPC.Windows.Security;
 
 namespace WinIPC.Windows.Pipes;
@@ -8,7 +12,7 @@ namespace WinIPC.Windows.Pipes;
 #if NET8_0_OR_GREATER
 [System.Runtime.Versioning.SupportedOSPlatform("windows")]
 #endif
-internal sealed class NamedPipeConnection : IIpcConnection, IIpcPeerInspector, IIpcPeerLiveness
+internal sealed class NamedPipeConnection : IIpcConnection, IIpcPeerInspector, IIpcPeerLiveness, IIpcHandleChannel
 {
     private readonly SafePipeHandle _pipe;
     private readonly bool _isServer;
@@ -27,6 +31,38 @@ internal sealed class NamedPipeConnection : IIpcConnection, IIpcPeerInspector, I
         _pipe = pipe;
         _isServer = isServer;
         Peer = peer;
+        Handles = new HandleExchange(this);
+    }
+
+    /// <summary>Handle passing for this connection (sending and the table of received handles).</summary>
+    internal HandleExchange Handles { get; }
+
+    public void OnHandleFrame(IpcSession session, Frame frame) => Handles.OnFrame(session, frame);
+
+    /// <summary>
+    /// Opens the peer process for duplicating handles, or null when it can't be opened, has exited, or its identity
+    /// wasn't verified. The process handle kept since the handshake keeps the PID from being reused, and the start time
+    /// is compared as well.
+    /// </summary>
+    internal SafeProcessHandle? OpenPeerForDuplication()
+    {
+        lock (_lock)
+        {
+            if (_disposed || _peerProcess is null || Peer.ProcessId is not int pid || WindowsSecurity.GetExitTime(_peerProcess) is not null)
+            {
+                return null;
+            }
+
+            DateTimeOffset? start = WindowsSecurity.GetStartTime(_peerProcess);
+            SafeProcessHandle process = HandleNativeMethods.OpenProcess(HandleNativeMethods.PROCESS_DUP_HANDLE | HandleNativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, 0, (uint)pid);
+            if (process.IsInvalid || start is null || WindowsSecurity.GetStartTime(process) != start)
+            {
+                process.Dispose();
+                return null;
+            }
+
+            return process;
+        }
     }
 
     public Stream Stream { get; }
@@ -161,6 +197,7 @@ internal sealed class NamedPipeConnection : IIpcConnection, IIpcPeerInspector, I
         }
 
         process?.Dispose();
+        Handles.Dispose();
         Stream.Dispose();
     }
 

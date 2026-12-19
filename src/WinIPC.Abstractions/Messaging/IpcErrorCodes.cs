@@ -23,6 +23,14 @@ public static class IpcErrorCodes
     public const int StreamIoFailed = 14;
     /// <summary>The source changed size while it was sent, or can't seek for a resume.</summary>
     public const int StreamSourceChanged = 15;
+    /// <summary>The receiver doesn't accept handles of this kind from this peer (<c>IpcSecurityOptions.AcceptedHandles</c>, <c>HandlePermission</c>).</summary>
+    public const int HandleNotAccepted = 20;
+    /// <summary>Duplicating the handle failed: neither process may duplicate handles into or out of the other, or the peer exited.</summary>
+    public const int HandleTransferFailed = 21;
+    /// <summary>The handle isn't the kind of object it was offered as, or a push couldn't be verified.</summary>
+    public const int HandleRejected = 22;
+    /// <summary>The receiver already holds the most handles that were sent but not yet taken (<c>MaxPendingHandles</c>).</summary>
+    public const int TooManyPendingHandles = 23;
     /// <summary>The first code applications may use.</summary>
     public const int FirstUserCode = 1000;
 }

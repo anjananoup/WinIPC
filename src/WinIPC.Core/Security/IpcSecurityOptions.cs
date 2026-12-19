@@ -148,6 +148,38 @@ public sealed class IpcSecurityOptions
         return this;
     }
 
+    /// <summary>
+    /// The kinds of Windows handles this side accepts from its peer through the handle-passing API in WinIPC.Windows
+    /// (<c>IpcHandles</c>). Default <see cref="IpcHandleKinds.None"/>: offers are refused with <see cref="IpcStatus.Denied"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>Behaviour:</b> the library moves the handle when the peer offers it, before any message refers to it.
+    /// The receiver duplicates the handle out of the sender's process when Windows lets it; otherwise the sender
+    /// duplicates it into the receiver, after proving it has the right to (docs/SECURITY.md, "Handle passing"). Either
+    /// way the receiver checks that the object is the kind it was offered as, and keeps it in a per-session table under a
+    /// token. The app sends the token in an ordinary message, and the receiving handler takes the handle with
+    /// <c>session.TakeFile(token)</c> and the like. Handle values from the peer are never used, so a peer can't make
+    /// this side use one of its own handles.</para>
+    /// <para><b>Risks:</b> a received handle gives this process exactly the access the sender granted, to an object the
+    /// peer chose: a file can be huge or change underneath, shared memory can change while it is read, an event or
+    /// mutex can be used to stall this side. A peer that can duplicate handles into this process (same user without
+    /// hardening, or a higher-privileged peer) could already do far more than pass a handle; WinIPC doesn't change that.</para>
+    /// <para><b>Recommendation:</b> accept only the kinds you use, require <see cref="HandlePermission"/> together with
+    /// allowed-app rules, and treat what you read through a received handle like any other untrusted input. Copy shared
+    /// memory out before validating it.</para>
+    /// </remarks>
+    public IpcHandleKinds AcceptedHandles { get; set; } = IpcHandleKinds.None;
+
+    /// <summary>
+    /// A permission the peer must hold to send handles to this side (see <see cref="IpcAppRule"/> grants). Null (default):
+    /// any admitted peer may send the kinds in <see cref="AcceptedHandles"/>.
+    /// </summary>
+    /// <remarks>
+    /// A peer admitted without peer rules, or by a rule with no <c>Grant</c> call, holds every permission and passes this
+    /// check, as with <see cref="RequirePermission"/>.
+    /// </remarks>
+    public string? HandlePermission { get; set; }
+
     /// <summary>The permission requirements, in the order they were added.</summary>
     public IReadOnlyList<KeyValuePair<string, string>> RequiredPermissions => _required;
 
@@ -186,6 +218,16 @@ public sealed class IpcSecurityOptions
         if (Handshake.Mode == IpcHandshakeMode.PinnedHostKey && !Protocol.KeyAgreement.IsSupported)
         {
             throw new PlatformNotSupportedException("The pinned-host-key handshake needs ECDH P-256: the .NET 8 build of WinIPC, or, on .NET Framework, the named-pipe transport from WinIPC.Windows (which provides it through Windows CNG).");
+        }
+
+        if ((AcceptedHandles & ~IpcHandleKinds.All) != 0)
+        {
+            throw new ArgumentException("Security.AcceptedHandles has unknown flags.");
+        }
+
+        if (HandlePermission is not null && string.IsNullOrWhiteSpace(HandlePermission))
+        {
+            throw new ArgumentException("Security.HandlePermission must be null or a permission name.");
         }
 
         if (PeerExitGracePeriod < TimeSpan.Zero || PeerExitGracePeriod > TimeSpan.FromMinutes(1))

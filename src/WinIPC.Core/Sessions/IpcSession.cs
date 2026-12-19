@@ -133,6 +133,11 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
 
     internal IpcOptions Options => _options;
 
+    /// <summary>The primary connection (handle passing needs the transport's view of the peer process).</summary>
+    internal IIpcConnection Connection => _connection;
+
+    internal IIpcLogger Logger => _logger;
+
     /// <summary>Receivers for incoming streams on this side.</summary>
     internal IpcStreamHandlers? StreamHandlers { get; }
 
@@ -907,11 +912,19 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
 
                 return null;
 
+            case FrameKind.HandleOffer:
+            case FrameKind.HandlePush:
+                RequireCorrelationId(frame);
+                OnHandleFrame(frame);
+                return null;
+
             case FrameKind.Response:
             case FrameKind.CommandAck:
             case FrameKind.StreamTicket:
             case FrameKind.SubscribeAck:
             case FrameKind.PublishAck:
+            case FrameKind.HandleOfferResult:
+            case FrameKind.HandlePushResult:
                 RequireCorrelationId(frame);
                 if (_pending.TryRemove(frame.CorrelationId, out TaskCompletionSource<Frame>? waiter))
                 {
@@ -1513,6 +1526,54 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
 
     internal void SendResult(FrameKind kind, long correlationId, byte[] payload)
         => EnqueueControl(new OutgoingFrame(kind, correlationId, payload));
+
+    // ---------------------------------------------------------------- handle passing
+
+    private void OnHandleFrame(Frame frame)
+    {
+        if (_connection is IIpcHandleChannel channel)
+        {
+            channel.OnHandleFrame(this, frame);
+            return;
+        }
+
+        FrameKind answer = frame.Kind == FrameKind.HandleOffer ? FrameKind.HandleOfferResult : FrameKind.HandlePushResult;
+        SendResult(answer, frame.CorrelationId, ResultCodec.EncodeFailure(IpcStatus.Denied, IpcErrorCodes.HandleNotAccepted, "This side can't receive handles over this transport."));
+    }
+
+    /// <summary>
+    /// Sending side of handle passing: sends a <see cref="FrameKind.HandleOffer"/> or <see cref="FrameKind.HandlePush"/>
+    /// frame and waits for the peer's result, within <see cref="IpcOptions.DefaultRequestTimeout"/>. Returns the result's body.
+    /// </summary>
+    internal async Task<IpcResult<byte[]>> ExchangeHandleFrameAsync(FrameKind kind, byte[] payload, CancellationToken cancellationToken)
+    {
+        if (!IsConnected)
+        {
+            return IpcResult<byte[]>.Failure(IpcStatus.Disconnected, IpcErrorCodes.None, "The session is closed.");
+        }
+
+        Exchange exchange = await SendAndWaitAsync(kind, FrameFlags.None, null, payload, _options.DefaultRequestTimeout, cancellationToken).ConfigureAwait(false);
+        if (exchange.Response is null)
+        {
+            return IpcResult<byte[]>.Failure(exchange.Status, IpcErrorCodes.None, exchange.Message);
+        }
+
+        try
+        {
+            if (!TryDecodeResult(exchange.Response, out DecodedResult result))
+            {
+                return IpcResult<byte[]>.Failure(IpcStatus.Disconnected, IpcErrorCodes.None, "The peer sent an invalid result and the session was closed.");
+            }
+
+            return result.Status == IpcStatus.Success
+                ? IpcResult<byte[]>.Success(Copy(result.Body))
+                : IpcResult<byte[]>.Failure(result.Status, result.ErrorCode, result.Message);
+        }
+        finally
+        {
+            exchange.Response.Release();
+        }
+    }
 
     /// <summary>Queues a control frame. Closes the session if the peer has stopped reading and the queue is full.</summary>
     private bool EnqueueControl(OutgoingFrame frame)
