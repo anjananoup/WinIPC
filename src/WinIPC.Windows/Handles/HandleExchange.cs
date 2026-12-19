@@ -342,7 +342,7 @@ internal sealed class HandleExchange : IDisposable
         }
     }
 
-    private async Task<IpcResult<long>> PushAsync(IpcSession session, SafeProcessHandle receiver, SafeKernelHandle copy, long pushId, uint challenge, CancellationToken cancellationToken)
+    private static async Task<IpcResult<long>> PushAsync(IpcSession session, SafeProcessHandle receiver, SafeKernelHandle copy, long pushId, uint challenge, CancellationToken cancellationToken)
     {
         IntPtr self = GetCurrentProcess();
         IntPtr target = receiver.DangerousGetHandle();
