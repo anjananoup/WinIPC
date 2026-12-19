@@ -25,7 +25,7 @@ The work queue after 1.0.0-rc.2. A scheduled task checks this file every 5 hours
 ## v2 roadmap (DESIGN.md)
 
 8. [x] **Source generator for typed handlers and clients.** An interface in, a typed client proxy and a handler registration out; AOT-safe, no reflection. (#22: new package WinIPC.Generators, `[IpcContract]`, used by the Native AOT sample.)
-9. [~] **Payload encryption.** (branch `step/payload-encryption`) An integrity mode that also encrypts payloads with AES-GCM (net8.0 and the CNG path), negotiated like `Auto`.
+9. [x] **Payload encryption.** (#23) An integrity mode that also encrypts payloads with AES-GCM (net8.0 and the CNG path), negotiated like `Auto`.
 10. [ ] **`PinnedHostKey` handshake.** The client pins the host's public key; the host proves possession in the handshake.
 11. [ ] **Action registry and implicit routing.** Resolve an action to a host without the caller naming the endpoint.
 12. [ ] **Activation.** Start the target when it isn't running (URI scheme, registered executable, or a custom `IActivator`).
