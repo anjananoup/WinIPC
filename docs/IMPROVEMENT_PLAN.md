@@ -31,8 +31,8 @@ The work queue after 1.0.0-rc.2. A scheduled task checks this file every 5 hours
 12. [x] **Activation.** (#26) Start the target when it isn't running (URI scheme, registered executable, or a custom `IActivator`).
 13. [x] **Secure handle passing.** (#27) Send a Windows handle (file, section, event) to the peer by duplicating it into the peer's process, with permission checks.
 14. [x] **Broker mode.** (#28) Broadcast between apps without a dedicated host process.
-15. [~] **Client process hardening helper.** Opt-in mitigations for client processes (DLL search order, process mitigation policies).
+15. [x] **Client process hardening helper.** (#29) Opt-in mitigations for client processes (DLL search order, process mitigation policies).
 
 ## Wrap-up
 
-16. [ ] **Release candidate.** Update DESIGN.md (status table), COMPARISON.md, BENCHMARKS.md, CHANGELOG.md and the version; a final review across all changes.
+16. [~] **Release candidate.** Update DESIGN.md (status table), COMPARISON.md, BENCHMARKS.md, CHANGELOG.md and the version; a final review across all changes.
