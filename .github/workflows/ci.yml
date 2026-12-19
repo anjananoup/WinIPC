@@ -47,6 +47,17 @@ jobs:
           if (-not ($output -match 'routed by action: echo from host: by action')) { throw "The action router did not find the host." }
           if (-not ($output -match 'AesGcm, encrypted')) { throw "The session was not encrypted." }
 
+      - name: Run Native AOT sample hardened (IpcProcessHardening)
+        shell: pwsh
+        run: |
+          $output = & ./artifacts/aot/WinIPC.Samples.Echo.exe harden
+          $output
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($output -match 'hardening: all applied')) { throw "A default hardening step failed." }
+          if (-not ($output -match 'dup-handle access by PID denied')) { throw "The process DACL still allows handle duplication." }
+          if (-not ($output -match '\[client\] Success: echo from host')) { throw "IPC failed after hardening." }
+          if (-not ($output -match 'routed by action: echo from host: by action')) { throw "Routing failed after hardening." }
+
       - name: Benchmarks over named pipes (indicative; shared CI runner)
         run: dotnet run --project benchmarks/WinIPC.Benchmarks -c Release --no-build -- all --pipes --size 1GB
 

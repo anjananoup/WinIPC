@@ -27,6 +27,7 @@ Release candidate for 1.0. **All v1 phases (0–7) are done**:
 - **Events:** topics with per-topic access, sticky values, slow-consumer policies and rate limits.
 - **File transfer:** a separate stream connection, 2 MB chunks, flow control, SHA-256 verification, safe file names, overwrite policies, resume.
 - **Adapters:** System.Text.Json (source-generated), Protobuf and Microsoft.Extensions.Logging.
+- **Process hardening:** `IpcProcessHardening.Apply()` denies handle duplication, memory writes and remote threads to other processes of the user and tightens DLL loading (opt-in, step by step).
 - **Broker mode:** `IpcBus` broadcasts between apps with no dedicated host; a named mutex elects a broker, and another member takes over when it exits.
 - **Handle passing:** files, shared memory, events, mutexes and semaphores passed to the peer with least access, verified on arrival, off by default (`IpcHandles`, `IpcSharedMemory`).
 - **Implicit routing:** hosts advertise actions in a registry (the Windows registry, per user or machine-wide), and `IpcActionRouter` sends to an action without knowing the endpoint.
@@ -123,6 +124,16 @@ IpcResult<string> result = await router.SendAsync("com.contoso.print", "report.p
 ```
 
 Apps that aren't running, aren't trusted, or have no handler are skipped. `SendCommandToAllAsync` reaches every registered app. To start an app that isn't running, the host registers an activation (`o.Activation = IpcActivation.Executable(Environment.ProcessPath!, "--background")` with `o.KeepAfterStop = true`) and the router gets `Activator = WindowsActivator.Default`. See docs/DESIGN.md §9.6–9.7.
+
+### Hardening a client process
+
+```csharp
+// First thing in Main: report what applied, then carry on.
+IpcHardeningResult hardening = IpcProcessHardening.Apply();
+logger.LogInformation("Process hardening: {Result}", hardening);
+```
+
+The defaults are the steps that rarely break apps; `IpcHardeningOptions` turns each one on or off. See docs/DESIGN.md §9.10.
 
 ### A bus without a host (broker mode)
 

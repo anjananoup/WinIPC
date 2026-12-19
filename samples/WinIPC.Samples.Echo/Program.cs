@@ -11,6 +11,7 @@ using WinIPC.Windows;
 //   WinIPC.Samples.Echo host     start a host on a named pipe (Windows)
 //   WinIPC.Samples.Echo client   connect to that host and send a request and a command (Windows)
 //   WinIPC.Samples.Echo demo     run host and client in one process (named pipes on Windows, in-memory elsewhere)
+//   WinIPC.Samples.Echo harden   apply IpcProcessHardening, check it, then run the demo (Windows)
 
 const string Endpoint = "winipc.samples.echo";
 string mode = args.Length > 0 ? args[0] : "demo";
@@ -30,6 +31,24 @@ switch (mode)
     case "client":
         await RunClientAsync(new NamedPipeTransport());
         break;
+    case "harden":
+        if (!windows)
+        {
+            Console.WriteLine("Process hardening is only available on Windows.");
+            return 1;
+        }
+
+        IpcHardeningResult hardening = IpcProcessHardening.Apply();
+        foreach (IpcHardeningStep step in hardening.Steps)
+        {
+            Console.WriteLine($"hardening: {step}");
+        }
+
+        Console.WriteLine(hardening.AllApplied ? "hardening: all applied" : "hardening: some steps failed");
+
+        // Another process of this user would open us by PID like this; the new DACL must refuse handle duplication.
+        Console.WriteLine($"hardening: dup-handle access by PID {(SelfCheck.CanDuplicateHandles() ? "allowed" : "denied")}");
+        goto case "demo";
     case "demo":
         IIpcTransport transport = windows ? new NamedPipeTransport() : new InMemoryTransport();
         Console.WriteLine($"Demo over {(windows ? "named pipes" : "the in-memory transport")}.");
@@ -41,7 +60,7 @@ switch (mode)
 
         break;
     default:
-        Console.WriteLine("Usage: WinIPC.Samples.Echo [host|client|demo]");
+        Console.WriteLine("Usage: WinIPC.Samples.Echo [host|client|demo|harden]");
         return 1;
 }
 
@@ -160,6 +179,28 @@ interface IGreeter
     Task<string> GreetAsync(string name);
 
     Task<int> TotalAsync(SumRequest request, System.Threading.CancellationToken cancellationToken = default);
+}
+
+static class SelfCheck
+{
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint access, int inherit, uint processId);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern int CloseHandle(IntPtr handle);
+
+    /// <summary>Opens this process by PID (a real access check, unlike the pseudo-handle) for PROCESS_DUP_HANDLE.</summary>
+    public static bool CanDuplicateHandles()
+    {
+        IntPtr handle = OpenProcess(0x0040, 0, (uint)Environment.ProcessId);
+        if (handle == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        _ = CloseHandle(handle);
+        return true;
+    }
 }
 
 sealed class Greeter : IGreeter

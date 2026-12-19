@@ -213,7 +213,7 @@ Trust is tied to the **connection and a session key**, never to a PID.
 | **Signed frames** | `HMAC-SHA256(sessionKey, seq ‖ header ‖ payload)`, truncated to 16 bytes, plus a sequence number per direction. A bad MAC, a replay or reordering ends the connection. |
 | **The host stamps the sender** | Clients can't set a "from" field. Handlers, event subscribers and file receivers get the verified `Sender`. |
 | **Permissions** | Named permissions granted to app rules and checked per action, topic and stream |
-| **Client hardening (opt-in)** | Pipe handles are non-inheritable. `ProcessHardening.Apply()` denies `DUP_HANDLE`, `VM_WRITE` and `CREATE_THREAD` to other processes, using an `OWNER RIGHTS` ACE. |
+| **Client hardening (opt-in)** | Pipe handles are non-inheritable. `IpcProcessHardening.Apply()` (§9.10) denies `DUP_HANDLE`, `VM_WRITE`, `VM_OPERATION` and `CREATE_THREAD` to other processes, using an `OWNER RIGHTS` ACE, and adds DLL-loading mitigations. |
 
 ### 5.4 Handshake modes
 
@@ -607,6 +607,22 @@ await bus.PublishAsync("price", "42", IpcSerializers.Utf8String);
 - **Delivery** is at most once. Events in flight when a broker exits are lost, members receive their own events, and sticky values start empty on a new broker.
 - **Security.** The broker is whoever wins the election, so members should check it with `TrustHosts`, and the broker should admit only member apps with `AllowApps`. The mutex gets a descriptor that gives only the current user access, and a mutex created first by another account is refused. A process that can hold the mutex can still stop the bus (denial of service), but with trusted-host rules it can't read or inject events.
 - New: `IpcBus`, `IpcBusOptions`, `IIpcBusElection`, `InMemoryBusElection`, `WindowsBusElection`, `IpcBusScope`, `IpcBusNamedPipes.UseNamedPipes`, log IDs 12000–12002.
+
+### 9.10 Client process hardening (v2)
+
+`IpcProcessHardening.Apply(options)` (WinIPC.Windows) hardens the current process. Call it once, early in `Main`. Each step runs on its own and is reported in `IpcHardeningResult.Steps`; nothing can be undone.
+
+| Step (option) | Default | What it does | Can break |
+|---|---|---|---|
+| `RestrictProcessAccess` | on | Protected DACL: query, synchronize and terminate for the user and Administrators, all for SYSTEM, read-control for `OWNER RIGHTS` (so the owner can't restore its implicit `WRITE_DAC`). No handle duplication, memory writes or remote threads from other processes of the user. `ProcessAccessSddl` replaces it. | Injecting tools, outside memory readers, peers pulling handles (they push instead) |
+| `SafeDllSearchOrder` | on | `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)` and `SetDllDirectory("")`: no current directory, no `PATH` | Native DLLs loaded by name from other folders |
+| `BlockRemoteAndLowLabelImages` | on | Image-load policy: no images from network shares or with a low mandatory label | DLLs run from shares |
+| `PreferSystem32Images` | on | Image-load policy: System32 before the app folder for system DLL names | Apps shipping their own copy of a system DLL |
+| `DisableExtensionPoints` | off | No AppInit DLLs, legacy hooks, Winsock LSPs or legacy IMEs | Legacy input methods, some accessibility tools |
+| `StrictHandleChecks` | off | Invalid handle use raises an exception | Any handle bug in the process ends it |
+| `MicrosoftSignedImagesOnly` | off | Only Microsoft-signed images load | Your own and third-party native DLLs |
+
+Arbitrary code guard (no dynamic code) isn't offered: it stops .NET's JIT. Thread objects keep their default DACL, and same-user code can still tamper with the app's files, so this raises the bar without removing SECURITY.md known limit 1. The Native AOT sample's `harden` mode applies the defaults, checks that opening itself by PID for `PROCESS_DUP_HANDLE` is denied, then runs the full demo; CI runs it on Windows.
 
 ## 10. Frame format (v1)
 
