@@ -22,6 +22,7 @@ The security boundary is Windows' own: **user account plus integrity level** (pl
 | **Sandboxed or low-integrity process** | Browser renderer, AppContainer app | Mandatory label (no-write-up), `AllowPackages` only for listed packages, integrity checks in app rules |
 | **Unlisted app of the same user** | Any other program the user runs | Allowed-app rules: package family name, signer, image path or hash, checked against OS-verified identity, never claimed names. Also handshake modes with secrets (pre-shared key, parent-child) |
 | **Pipe-name squatter** | Creates the pipe before the real host | `FILE_FLAG_FIRST_PIPE_INSTANCE` (the host fails to start rather than share the name). The client checks the server's process identity (`TrustHosts`) before it sends anything. The host proves the key first in key-based modes. With `PinnedHostKey`, the host must sign the handshake with a key the client pinned, which a squatter of any identity can't do |
+| **Action squatter** | An app of the same user registers itself for another app's action (`IpcActionRouter`) | Registrations only suggest endpoints. The router's clients still apply `TrustHosts` and the handshake, and skip a host that fails them before sending. Under the default order, an older registration outranks a newer one at equal priority. `Filter` can limit privileged actions to machine-wide (admin-written) entries |
 | **PID reuse / process clone** | The peer exits and another process gets its PID | The peer's process handle is held for the session, so the PID can't be reused while the session lives. The process start time is compared with the connection time. Stream connections must come from the same PID and start time. A process that has exited is detected (`CheckPeerLiveness`) |
 | **Connection-handle theft** | A process duplicates the pipe handle of an authenticated peer | Per-frame tags (AES-GCM or HMAC-SHA256) with per-direction keys and sequence numbers. A thief without the session key can't produce valid frames. Frames arriving after the peer process exited are refused |
 | **Malicious authenticated peer** | An allowed app that is compromised | Per-action permissions; size limits; a byte budget (`MaxBufferedInboundBytes`); count limits on requests, commands, streams, subscriptions and handshakes; publish rate limits; slow-consumer policies; strict parsing; sanitized file names. A peer can only waste its own session |
@@ -128,6 +129,15 @@ Rules add up: a peer gets the union of the grants of every rule it matches, and 
 Encryption costs little on top of the AES-GCM tag (see BENCHMARKS.md). It hides the action names and payloads; frame headers remain readable.
 
 `CheckPeerLiveness` (default on) closes a session whose peer process exited while frames keep arriving. `PeerExitGracePeriod` (default 2 s) is how long already-sent frames are accepted after the exit. Leave both as they are.
+
+**Implicit routing** (`IpcActionRouter`, `IpcHostBuilder.Advertise`):
+
+| Option | Behaviour | Risks | Recommendation |
+|---|---|---|---|
+| `WindowsActionRegistry.CurrentUser` | Any medium-integrity process of the user can add or change entries | Another app claims your action; without client rules, it receives your messages | Always give the router's client factory `TrustHosts` rules or `PinnedHostKey` |
+| `WindowsActionRegistry.Machine` | Only administrators can write; everyone can read | Writing needs elevation (an installer or a service) | Register services and privileged actions here, and route with `Filter = r => r.Scope == IpcActionScope.Machine` |
+| `Filter` / `Order` | Which claims to consider and in what order (default: priority, machine first, oldest first) | They act on claims, not identities | Use them for policy; leave identity to the client checks |
+| `CandidateTimeout` (2 s) | How long one candidate may take to connect | Each stale registration of an app that isn't running costs up to this much | Keep it short; `KeepAfterStop = false` (the default) removes entries when hosts stop |
 
 **Limits** (`IpcOptions`, `IpcHostOptions`; they can be changed but not removed):
 

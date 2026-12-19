@@ -28,6 +28,7 @@ public sealed class IpcHost : IDisposable
     private int _state; // 0 new, 1 started, 2 stopped
     private int _pendingHandshakes;
     private int _reservedSlots; // sessions plus connections in the handshake that will become sessions
+    private readonly List<(IpcAdvertisement Advertisement, string Action)> _advertised = new();
 
     internal IpcHost(string endpoint, IIpcTransport transport, IpcHostOptions options)
     {
@@ -94,6 +95,16 @@ public sealed class IpcHost : IDisposable
 
         _acceptLoop = Task.Run(AcceptLoopAsync, CancellationToken.None);
         _logger.Write(IpcLogLevel.Information, IpcEventIds.HostStarted, $"Host listening on '{Endpoint}'.");
+        try
+        {
+            AdvertiseActions();
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+
         return Task.CompletedTask;
     }
 
@@ -113,6 +124,7 @@ public sealed class IpcHost : IDisposable
         }
 
         await Task.WhenAll(_sessions.Values.Select(s => s.CloseAsync())).ConfigureAwait(false);
+        WithdrawActions();
         Events.Stop();
         Streams.Resume.Clear();
         _logger.Write(IpcLogLevel.Information, IpcEventIds.HostStopped, $"Host on '{Endpoint}' stopped.");
@@ -129,12 +141,77 @@ public sealed class IpcHost : IDisposable
             {
                 session.Abort();
             }
+
+            WithdrawActions();
         }
 
         Events.Stop();
         Streams.Resume.Clear();
 
         _stopping.Dispose();
+    }
+
+    /// <summary>Registers the advertised actions; on failure, removes the ones already registered and throws.</summary>
+    private void AdvertiseActions()
+    {
+        foreach (IpcAdvertisement advertisement in _options.Advertisements)
+        {
+            foreach (string action in advertisement.Actions)
+            {
+                if (!Requests.TryGet(action, out _) && !Commands.TryGet(action, out _))
+                {
+                    _logger.Write(IpcLogLevel.Warning, IpcEventIds.ActionsAdvertised, $"Advertising action '{action}', which has no request or command handler yet.");
+                }
+
+                var registration = new IpcActionRegistration(action, Endpoint)
+                {
+                    AppName = advertisement.Options.AppName ?? (_options.AppName.Length == 0 ? null : _options.AppName),
+                    Priority = advertisement.Options.Priority,
+                };
+                foreach (KeyValuePair<string, string> property in advertisement.Options.Properties)
+                {
+                    registration.Properties[property.Key] = property.Value;
+                }
+
+                advertisement.Registry.Register(registration);
+                _advertised.Add((advertisement, action));
+            }
+        }
+
+        if (_advertised.Count > 0)
+        {
+            _logger.Write(IpcLogLevel.Information, IpcEventIds.ActionsAdvertised, $"Advertised {_advertised.Count} action(s) for '{Endpoint}'.");
+        }
+    }
+
+    /// <summary>Removes the registrations this host added, except those kept after stop. Never throws.</summary>
+    private void WithdrawActions()
+    {
+        List<(IpcAdvertisement Advertisement, string Action)> advertised;
+        lock (_advertised)
+        {
+            advertised = _advertised.ToList();
+            _advertised.Clear();
+        }
+
+        foreach ((IpcAdvertisement advertisement, string action) in advertised)
+        {
+            if (advertisement.Options.KeepAfterStop)
+            {
+                continue;
+            }
+
+            try
+            {
+                advertisement.Registry.Unregister(action, Endpoint);
+            }
+#pragma warning disable CA1031 // Stopping must not fail because a registry entry couldn't be removed.
+            catch (Exception ex)
+#pragma warning restore CA1031
+            {
+                _logger.Write(IpcLogLevel.Warning, IpcEventIds.ActionsAdvertised, $"Couldn't remove the registration of '{action}' for '{Endpoint}'.", ex);
+            }
+        }
     }
 
     private async Task AcceptLoopAsync()

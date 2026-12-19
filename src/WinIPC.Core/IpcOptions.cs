@@ -203,6 +203,9 @@ public sealed class IpcHostOptions : IpcOptions
     /// <summary>How long a secret from <c>IpcHost.PrepareChild</c> stays valid if the child never connects. Default 60 seconds.</summary>
     public TimeSpan ChildConnectTimeout { get; set; } = TimeSpan.FromSeconds(60);
 
+    /// <summary>Actions to register when the host starts (<c>IpcHostBuilder.Advertise</c>).</summary>
+    internal List<IpcAdvertisement> Advertisements { get; } = new();
+
     /// <summary>Finds the pending child launch for a connecting process (set by the host).</summary>
     internal Func<int?, IpcChildLaunch?>? FindChildLaunch { get; set; }
 
