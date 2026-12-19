@@ -12,6 +12,8 @@
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
     <PackageReference Include="xunit" />
     <PackageReference Include="xunit.runner.visualstudio" />
+    <!-- runs the source generator in-process for ContractGeneratorTests -->
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" VersionOverride="4.8.0" />
   </ItemGroup>
 
   <ItemGroup>
@@ -20,5 +22,7 @@
     <ProjectReference Include="..\..\src\WinIPC.Serialization.SystemTextJson\WinIPC.Serialization.SystemTextJson.csproj" />
     <ProjectReference Include="..\..\src\WinIPC.Serialization.Protobuf\WinIPC.Serialization.Protobuf.csproj" />
     <ProjectReference Include="..\..\src\WinIPC.Extensions.Logging\WinIPC.Extensions.Logging.csproj" />
+    <!-- as a generator for ContractTests, and as a library for ContractGeneratorTests -->
+    <ProjectReference Include="..\..\src\WinIPC.Generators\WinIPC.Generators.csproj" OutputItemType="Analyzer" />
   </ItemGroup>
 </Project>

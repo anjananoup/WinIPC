@@ -17,6 +17,8 @@ string mode = args.Length > 0 ? args[0] : "demo";
 bool windows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
 var logger = new ConsoleLogger();
 IIpcSerializer<SumRequest> SumJson = IpcJson.Serializer(SampleJson.Default.SumRequest);
+// For typed contracts: built-in serializers for string and byte[], System.Text.Json (source-generated) for the rest.
+IIpcSerializerResolver serializers = IpcJson.Resolver(SampleJson.Default);
 
 switch (mode)
 {
@@ -58,6 +60,9 @@ async Task<IpcHost> RunHostAsync(IIpcTransport transport, bool waitForEnter)
         (SumRequest req, IpcRequestContext _) => new SumRequest { Numbers = req.Numbers, Total = req.Numbers.Sum() });
     host.Commands.Handle("print", IpcSerializers.Utf8String,
         (string text, IpcCommandContext ctx) => Console.WriteLine($"[host] command from '{ctx.Session.PeerAppName}': {text}"));
+
+    // A typed contract: the generator writes GreeterIpc.Register and GreeterClient from the IGreeter interface.
+    GreeterIpc.Register(host, new Greeter(), serializers);
 
     // Clients may publish to "chat"; only the host publishes to "status", which new subscribers get right away.
     host.Events.Topic("status", t => t.Sticky = true)
@@ -106,6 +111,9 @@ async Task RunClientAsync(IIpcTransport transport)
     IpcResult ack = await client.Commands.SendAsync("print", "hi from the client", IpcSerializers.Utf8String, requireAck: true);
     Console.WriteLine($"[client] command acknowledged: {ack.Status}");
 
+    IGreeter greeter = new GreeterClient(client, serializers);
+    Console.WriteLine($"[client] typed contract: {await greeter.GreetAsync("Ada")}, total {await greeter.TotalAsync(new SumRequest { Numbers = new[] { 5, 6 } })}");
+
     IpcResult<string> missing = await client.Requests.SendAsync("nope", "x", IpcSerializers.Utf8String, IpcSerializers.Utf8String);
     Console.WriteLine($"[client] unknown action: {missing.Status}");
 
@@ -128,6 +136,21 @@ async Task RunClientAsync(IIpcTransport transport)
     await client.DisconnectAsync();
 }
 
+[IpcContract]
+interface IGreeter
+{
+    Task<string> GreetAsync(string name);
+
+    Task<int> TotalAsync(SumRequest request, System.Threading.CancellationToken cancellationToken = default);
+}
+
+sealed class Greeter : IGreeter
+{
+    public Task<string> GreetAsync(string name) => Task.FromResult($"hello, {name}");
+
+    public Task<int> TotalAsync(SumRequest request, System.Threading.CancellationToken cancellationToken = default) => Task.FromResult(request.Numbers.Sum());
+}
+
 sealed class SumRequest
 {
     public int[] Numbers { get; set; } = Array.Empty<int>();
@@ -136,6 +159,7 @@ sealed class SumRequest
 }
 
 [System.Text.Json.Serialization.JsonSerializable(typeof(SumRequest))]
+[System.Text.Json.Serialization.JsonSerializable(typeof(int))]
 sealed partial class SampleJson : System.Text.Json.Serialization.JsonSerializerContext
 {
 }
