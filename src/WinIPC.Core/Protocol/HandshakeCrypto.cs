@@ -16,6 +16,7 @@ internal static class HandshakeCrypto
     private static readonly byte[] StreamJoinedLabel = Encoding.ASCII.GetBytes("WinIPC/1 stream joined");
     private static readonly byte[] StreamKeyLabel = Encoding.ASCII.GetBytes("WinIPC/1 stream key");
     private static readonly byte[] GcmKeyLabel = Encoding.ASCII.GetBytes("WinIPC/1 aes-gcm frame key");
+    private static readonly byte[] PinnedHostKeyLabel = Encoding.ASCII.GetBytes("WinIPC/1 pinned host key");
     private static readonly byte[] GcmCipherKeyLabel = Encoding.ASCII.GetBytes("WinIPC/1 aes-gcm cipher key");
 
     public static byte[] RandomBytes(int count)
@@ -48,6 +49,14 @@ internal static class HandshakeCrypto
     /// </summary>
     public static byte[] HostProof(byte[] key, byte[] helloPayload, byte[] hostNonce)
         => Mac(key, HostProofLabel, Hash(helloPayload), hostNonce);
+
+    /// <summary>
+    /// What the host signs in the pinned-host-key handshake: the client's Hello (and so its nonce), the host's nonce, its
+    /// long-term public key and its fresh key-agreement key. The rest of HelloAck is covered by the transcript, which
+    /// goes into the session key.
+    /// </summary>
+    public static byte[] PinnedHostHash(byte[] helloPayload, byte[] hostNonce, byte[] hostPublicKey, byte[] agreementKey)
+        => Hash(PinnedHostKeyLabel, Hash(helloPayload), hostNonce, hostPublicKey, agreementKey);
 
     /// <summary>The client's proof covers the whole transcript (Hello and HelloAck).</summary>
     public static byte[] ClientProof(byte[] key, byte[] transcriptHash) => Mac(key, ClientProofLabel, transcriptHash);

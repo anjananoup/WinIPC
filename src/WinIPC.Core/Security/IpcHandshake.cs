@@ -14,6 +14,11 @@ public enum IpcHandshakeMode : byte
     PreSharedKey = 3,
     /// <summary>Your own <see cref="IIpcHandshakeAuthenticator"/>.</summary>
     Custom = 4,
+    /// <summary>
+    /// The host signs the handshake with a key the client has pinned. See <see cref="IpcHandshake.HostKey"/> and
+    /// <see cref="IpcHandshake.PinnedHostKey(byte[][])"/>.
+    /// </summary>
+    PinnedHostKey = 5,
 }
 
 /// <summary>
@@ -107,6 +112,8 @@ public enum IpcEncryption : byte
 /// <item><see cref="ParentChild"/>: the host starts the client itself. Strongest for helper processes.</item>
 /// <item><see cref="PreSharedKey"/>: both sides got a key at install time. Use it when OS identity can't tell your apps
 /// apart from others, or the session key must not be derivable from pipe bytes.</item>
+/// <item><see cref="HostKey"/> / <see cref="PinnedHostKey(byte[][])"/>: clients must be sure they reach the real host
+/// (for example a service), not a process that took the pipe name first.</item>
 /// <item><see cref="Custom"/>: tokens, certificates or anything else your code checks.</item>
 /// </list>
 /// <para>Every mode still applies pipe access and peer rules; key-based modes add to them.</para>
@@ -115,11 +122,13 @@ public sealed class IpcHandshake
 {
     private readonly byte[]? _key;
 
-    private IpcHandshake(IpcHandshakeMode mode, byte[]? key, IIpcHandshakeAuthenticator? authenticator)
+    private IpcHandshake(IpcHandshakeMode mode, byte[]? key, IIpcHandshakeAuthenticator? authenticator, IpcHostKey? hostKey = null, byte[][]? pins = null)
     {
         Mode = mode;
         _key = key;
         Authenticator = authenticator;
+        SigningKey = hostKey;
+        Pins = pins;
     }
 
     /// <summary>The mode.</summary>
@@ -183,6 +192,131 @@ public sealed class IpcHandshake
     /// </remarks>
     public static IpcHandshake Custom(IIpcHandshakeAuthenticator authenticator)
         => new(IpcHandshakeMode.Custom, null, authenticator ?? throw new ArgumentNullException(nameof(authenticator)));
+
+    /// <summary>
+    /// Host side of the pinned-host-key handshake: the host signs every handshake with <paramref name="key"/>, and
+    /// clients that pinned its public key (<see cref="PinnedHostKey(byte[][])"/>) check the signature.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>Behaviour:</b> the host signs the client's Hello, its own nonce and a fresh ECDH P-256 key. The client
+    /// refuses a host whose key isn't pinned or whose signature is wrong, before it sends anything about itself. Both
+    /// sides mix the ECDH secret into the session key, so a process that relays the handshake can't read or change
+    /// frames afterwards. Clients are still admitted by OS identity (pipe access and peer rules), as in
+    /// <see cref="OsIdentity"/>; this mode authenticates the host only.</para>
+    /// <para><b>Risks:</b> the host is only as authentic as its private key is safe (see <see cref="IpcHostKey"/>).
+    /// Replacing the key means updating every client's pin, so pin the next key too before rotating.</para>
+    /// <para><b>Availability:</b> the .NET 8 build, and the netstandard2.0 build on Windows once the named-pipe transport
+    /// has been created (ECDH through CNG).</para>
+    /// </remarks>
+    public static IpcHandshake HostKey(IpcHostKey key)
+        => new(IpcHandshakeMode.PinnedHostKey, null, null, hostKey: key ?? throw new ArgumentNullException(nameof(key)));
+
+    /// <summary>
+    /// Client side of the pinned-host-key handshake: connect only to a host that proves it holds one of these keys
+    /// (<see cref="IpcHostKey.PublicKey"/>, 65 bytes each). Pin more than one to rotate keys without breaking clients.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>Protects against:</b> a process that registers the pipe name before the real host (name squatting), or
+    /// that sits between the two: it can't produce the signature, so the client fails with
+    /// <see cref="IpcHandshakeException"/> without sending its own credentials. Combine it with <c>TrustHosts</c> rules,
+    /// which check the host's OS identity, for defence in depth.</para>
+    /// <para><b>Risks:</b> a pinned key you can no longer use (lost or replaced) locks clients out until they get a new
+    /// pin. Public keys aren't secret; ship them with the client.</para>
+    /// </remarks>
+    public static IpcHandshake PinnedHostKey(params byte[][] publicKeys)
+    {
+        if (publicKeys is null || publicKeys.Length == 0)
+        {
+            throw new ArgumentException("Pin at least one host public key.", nameof(publicKeys));
+        }
+
+        var pins = new byte[publicKeys.Length][];
+        for (int i = 0; i < publicKeys.Length; i++)
+        {
+            try
+            {
+                Protocol.KeyAgreement.CheckPoint(publicKeys[i]);
+            }
+            catch (Protocol.IpcProtocolViolationException)
+            {
+                throw new ArgumentException($"Host public key {i} is not a 65-byte P-256 public key (IpcHostKey.PublicKey).", nameof(publicKeys));
+            }
+
+            pins[i] = Protocol.HandshakeCrypto.Hash(publicKeys[i]);
+        }
+
+        return new(IpcHandshakeMode.PinnedHostKey, null, null, pins: pins);
+    }
+
+    /// <summary>
+    /// Like <see cref="PinnedHostKey(byte[][])"/>, with the keys' fingerprints (<see cref="IpcHostKey.Fingerprint"/>: 64 hex
+    /// digits, SHA-256 of the public key), which fit in a configuration file.
+    /// </summary>
+    public static IpcHandshake PinnedHostKeyFingerprints(params string[] fingerprints)
+    {
+        if (fingerprints is null || fingerprints.Length == 0)
+        {
+            throw new ArgumentException("Pin at least one host key fingerprint.", nameof(fingerprints));
+        }
+
+        var pins = new byte[fingerprints.Length][];
+        for (int i = 0; i < fingerprints.Length; i++)
+        {
+            pins[i] = ParseFingerprint(fingerprints[i]) ?? throw new ArgumentException($"Fingerprint {i} is not 64 hex digits (IpcHostKey.Fingerprint).", nameof(fingerprints));
+        }
+
+        return new(IpcHandshakeMode.PinnedHostKey, null, null, pins: pins);
+    }
+
+    /// <summary>The host's signing key of a <see cref="IpcHandshakeMode.PinnedHostKey"/> handshake, on the host side.</summary>
+    internal IpcHostKey? SigningKey { get; }
+
+    /// <summary>SHA-256 of each pinned host public key, on the client side.</summary>
+    internal byte[][]? Pins { get; }
+
+    /// <summary>True when <paramref name="publicKey"/> is pinned.</summary>
+    internal bool IsPinned(byte[] publicKey)
+    {
+        byte[] hash = Protocol.HandshakeCrypto.Hash(publicKey);
+        return Pins is not null && Pins.Any(pin => pin.AsSpan().SequenceEqual(hash));
+    }
+
+    private static byte[]? ParseFingerprint(string? text)
+    {
+        if (text is null)
+        {
+            return null;
+        }
+
+        text = text.Trim().Replace(":", string.Empty);
+        if (text.Length != 64)
+        {
+            return null;
+        }
+
+        byte[] result = new byte[32];
+        for (int i = 0; i < 32; i++)
+        {
+            int high = HexValue(text[2 * i]);
+            int low = HexValue(text[(2 * i) + 1]);
+            if (high < 0 || low < 0)
+            {
+                return null;
+            }
+
+            result[i] = (byte)((high << 4) | low);
+        }
+
+        return result;
+    }
+
+    private static int HexValue(char c) => c switch
+    {
+        >= '0' and <= '9' => c - '0',
+        >= 'a' and <= 'f' => c - 'a' + 10,
+        >= 'A' and <= 'F' => c - 'A' + 10,
+        _ => -1,
+    };
 
     /// <summary>Client side of the parent-child handshake, with the secret the parent handed over.</summary>
     internal static IpcHandshake ParentChildClient(byte[] secret) => new(IpcHandshakeMode.ParentChild, secret, null);

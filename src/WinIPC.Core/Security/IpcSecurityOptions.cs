@@ -183,6 +183,11 @@ public sealed class IpcSecurityOptions
             throw new PlatformNotSupportedException("Security.Encryption Required needs AES-GCM: the .NET 8 build of WinIPC with a CPU that has AES instructions, or, on .NET Framework, the named-pipe transport from WinIPC.Windows (which provides it through Windows CNG). Use Preferred to connect unencrypted where it isn't available.");
         }
 
+        if (Handshake.Mode == IpcHandshakeMode.PinnedHostKey && !Protocol.KeyAgreement.IsSupported)
+        {
+            throw new PlatformNotSupportedException("The pinned-host-key handshake needs ECDH P-256: the .NET 8 build of WinIPC, or, on .NET Framework, the named-pipe transport from WinIPC.Windows (which provides it through Windows CNG).");
+        }
+
         if (PeerExitGracePeriod < TimeSpan.Zero || PeerExitGracePeriod > TimeSpan.FromMinutes(1))
         {
             throw new ArgumentException("Security.PeerExitGracePeriod must be between 0 and 1 minute.");

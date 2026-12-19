@@ -13,7 +13,9 @@ namespace WinIPC.Protocol;
 /// HelloDone  H→C  [status:1][secretLen:2][hostSecret][textLen:2][reason]    + [keyLen:2][hostKey] when accepted and encrypted
 /// </code>
 /// "Encrypted" means the HelloAck carries the encryption feature bit; only then do the two extensions appear, so peers
-/// that predate encryption never see them. The keys are P-256 public keys (<see cref="KeyAgreement"/>).
+/// that predate encryption never see them. The keys are P-256 public keys (<see cref="KeyAgreement"/>). The
+/// pinned-host-key handshake never uses the extensions: its proofs carry the keys (hostProof is
+/// [alg:1][hostPublicKey:65][hostAgreementKey:65][signature:64], clientProof is the client's agreement key).
 /// </summary>
 internal static class Handshake
 {
@@ -65,6 +67,40 @@ internal static class Handshake
         }
 
         return m;
+    }
+
+    /// <summary>The only signature algorithm of the pinned-host-key proof: ECDSA P-256 with SHA-256, r then s.</summary>
+    public const byte PinnedAlgorithmP256 = 1;
+
+    /// <summary>Size of the pinned-host-key proof: algorithm, host public key, agreement key, signature.</summary>
+    public const int PinnedProofSize = 1 + (2 * KeyAgreement.PublicKeySize) + 64;
+
+    /// <summary>HelloAck's host proof in the pinned-host-key handshake.</summary>
+    public static byte[] EncodePinnedProof(byte[] hostPublicKey, byte[] agreementKey, byte[] signature)
+    {
+        byte[] proof = new byte[PinnedProofSize];
+        proof[0] = PinnedAlgorithmP256;
+        Buffer.BlockCopy(hostPublicKey, 0, proof, 1, KeyAgreement.PublicKeySize);
+        Buffer.BlockCopy(agreementKey, 0, proof, 1 + KeyAgreement.PublicKeySize, KeyAgreement.PublicKeySize);
+        Buffer.BlockCopy(signature, 0, proof, 1 + (2 * KeyAgreement.PublicKeySize), 64);
+        return proof;
+    }
+
+    /// <summary>Splits a pinned-host-key proof; null when it has the wrong size or algorithm.</summary>
+    public static (byte[] HostPublicKey, byte[] AgreementKey, byte[] Signature)? DecodePinnedProof(byte[] proof)
+    {
+        if (proof.Length != PinnedProofSize || proof[0] != PinnedAlgorithmP256)
+        {
+            return null;
+        }
+
+        byte[] hostKey = new byte[KeyAgreement.PublicKeySize];
+        byte[] agreementKey = new byte[KeyAgreement.PublicKeySize];
+        byte[] signature = new byte[64];
+        Buffer.BlockCopy(proof, 1, hostKey, 0, hostKey.Length);
+        Buffer.BlockCopy(proof, 1 + KeyAgreement.PublicKeySize, agreementKey, 0, agreementKey.Length);
+        Buffer.BlockCopy(proof, 1 + (2 * KeyAgreement.PublicKeySize), signature, 0, signature.Length);
+        return (hostKey, agreementKey, signature);
     }
 
     public static byte[] EncodeProof(byte[] auth, byte[]? key = null)

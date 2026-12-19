@@ -224,6 +224,8 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                 }
 
                 // The host proves itself first, so a fake host learns nothing about our key.
+                bool pinned = handshake.Mode == IpcHandshakeMode.PinnedHostKey;
+                byte[]? hostAgreementKey = pinned ? CheckPinnedHost(handshake, hello, ack) : null;
                 byte[] helloHash = HandshakeCrypto.Hash(hello);
                 var hostContext = new IpcHandshakeContext(IpcPeerRole.Host, Peer, clientNonce, ack.Nonce, helloHash);
                 bool hostOk = handshake.Mode switch
@@ -231,6 +233,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                     IpcHandshakeMode.PreSharedKey or IpcHandshakeMode.ParentChild
                         => HandshakeCrypto.FixedTimeEquals(ack.Auth, HandshakeCrypto.HostProof(handshake.Key!, hello, ack.Nonce)),
                     IpcHandshakeMode.Custom => Authenticate(() => handshake.Authenticator!.VerifyHostProof(hostContext, ack.Auth)),
+                    IpcHandshakeMode.PinnedHostKey => true, // checked above
                     _ => ack.Auth.Length == 0,
                 };
                 if (!hostOk)
@@ -241,24 +244,33 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
 
                 byte[] transcript = HandshakeCrypto.Hash(hello, ackFrame.Payload);
                 var clientContext = new IpcHandshakeContext(IpcPeerRole.Host, Peer, clientNonce, ack.Nonce, transcript);
+
+                // Encrypted and pinned-host-key sessions also agree on a secret no handshake byte reveals (ephemeral
+                // ECDH). The pinned-host-key handshake carries the keys in its proofs; otherwise they follow them.
+                using KeyAgreement? agreement = encrypted || pinned ? KeyAgreement.Create() : null;
+                bool keysAfterProofs = encrypted && !pinned;
+                byte[]? agreed = pinned ? agreement!.DeriveSecret(hostAgreementKey!) : null;
                 byte[] proof = handshake.Mode switch
                 {
                     IpcHandshakeMode.PreSharedKey or IpcHandshakeMode.ParentChild => HandshakeCrypto.ClientProof(handshake.Key!, transcript),
                     IpcHandshakeMode.Custom => Authenticate(() => handshake.Authenticator!.CreateClientProof(clientContext)) ?? Array.Empty<byte>(),
+                    IpcHandshakeMode.PinnedHostKey => agreement!.PublicKey,
                     _ => Array.Empty<byte>(),
                 };
-                // An encrypted session also agrees on a secret no handshake byte reveals (ephemeral ECDH).
-                using KeyAgreement? agreement = encrypted ? KeyAgreement.Create() : null;
-                await WriteDirectAsync(FrameKind.HelloProof, Handshake.EncodeProof(proof, agreement?.PublicKey), token).ConfigureAwait(false);
+                await WriteDirectAsync(FrameKind.HelloProof, Handshake.EncodeProof(proof, keysAfterProofs ? agreement!.PublicKey : null), token).ConfigureAwait(false);
 
                 Frame doneFrame = await ReadHandshakeFrameAsync(FrameKind.HelloDone, token).ConfigureAwait(false);
-                (byte status, byte[] hostSecret, string text, byte[]? hostKey) = Handshake.DecodeDone(doneFrame.Payload, encrypted);
+                (byte status, byte[] hostSecret, string text, byte[]? hostKey) = Handshake.DecodeDone(doneFrame.Payload, keysAfterProofs);
                 if (status != Handshake.Accepted)
                 {
                     throw new IpcHandshakeException("The host rejected the connection: " + text);
                 }
 
-                byte[]? agreed = agreement?.DeriveSecret(hostKey!);
+                if (keysAfterProofs)
+                {
+                    agreed = agreement!.DeriveSecret(hostKey!);
+                }
+
                 byte[]? modeSecret = handshake.Mode == IpcHandshakeMode.Custom ? Authenticate(() => handshake.Authenticator!.GetSessionSecret(clientContext)) : handshake.Key;
                 EnableIntegrity(ack.Integrity, hostSecret, transcript, modeSecret, isHost: false, encrypted, agreed);
                 _peerMaxMessageSize = ack.MaxMessageSize;
@@ -360,10 +372,14 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                 }
 
                 var hostContext = new IpcHandshakeContext(IpcPeerRole.Client, Peer, hello.Nonce, hostNonce, HandshakeCrypto.Hash(helloFrame.Payload));
+                bool pinned = handshake.Mode == IpcHandshakeMode.PinnedHostKey;
+                bool keysAfterProofs = encrypted && !pinned;
+                using KeyAgreement? agreement = encrypted || pinned ? KeyAgreement.Create() : null;
                 byte[] hostProof = handshake.Mode switch
                 {
                     IpcHandshakeMode.PreSharedKey or IpcHandshakeMode.ParentChild => HandshakeCrypto.HostProof(key!, helloFrame.Payload, hostNonce),
                     IpcHandshakeMode.Custom => Authenticate(() => handshake.Authenticator!.CreateHostProof(hostContext)) ?? Array.Empty<byte>(),
+                    IpcHandshakeMode.PinnedHostKey => SignPinnedProof(handshake.SigningKey!, helloFrame.Payload, hostNonce, agreement!.PublicKey),
                     _ => Array.Empty<byte>(),
                 };
                 int ackFeatures = IntegrityNegotiation.LocalFeatures | (encrypted ? IntegrityNegotiation.FeatureEncryption : 0);
@@ -371,13 +387,14 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                 await WriteDirectAsync(FrameKind.HelloAck, ack, token).ConfigureAwait(false);
 
                 Frame proofFrame = await ReadHandshakeFrameAsync(FrameKind.HelloProof, token).ConfigureAwait(false);
-                (byte[] proof, byte[]? clientKey) = Handshake.DecodeProof(proofFrame.Payload, encrypted);
+                (byte[] proof, byte[]? clientKey) = Handshake.DecodeProof(proofFrame.Payload, keysAfterProofs);
                 byte[] transcript = HandshakeCrypto.Hash(helloFrame.Payload, ack);
                 var clientContext = new IpcHandshakeContext(IpcPeerRole.Client, Peer, hello.Nonce, hostNonce, transcript);
                 bool clientOk = handshake.Mode switch
                 {
                     IpcHandshakeMode.PreSharedKey or IpcHandshakeMode.ParentChild => HandshakeCrypto.FixedTimeEquals(proof, HandshakeCrypto.ClientProof(key!, transcript)),
                     IpcHandshakeMode.Custom => Authenticate(() => handshake.Authenticator!.VerifyClientProof(clientContext, proof)),
+                    IpcHandshakeMode.PinnedHostKey => proof.Length == KeyAgreement.PublicKeySize, // its agreement key, checked below
                     _ => proof.Length == 0,
                 };
 
@@ -395,16 +412,65 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                 }
 
                 // The client's key is checked (a point on the curve) before anything is sent back.
-                using KeyAgreement? agreement = encrypted ? KeyAgreement.Create() : null;
-                byte[]? agreed = agreement?.DeriveSecret(clientKey!);
+                byte[]? agreed = agreement?.DeriveSecret(pinned ? proof : clientKey!);
                 byte[] hostSecret = HandshakeCrypto.RandomBytes(Handshake.SecretSize);
-                await WriteDirectAsync(FrameKind.HelloDone, Handshake.EncodeDone(Handshake.Accepted, hostSecret, string.Empty, agreement?.PublicKey), token).ConfigureAwait(false);
+                await WriteDirectAsync(FrameKind.HelloDone, Handshake.EncodeDone(Handshake.Accepted, hostSecret, string.Empty, keysAfterProofs ? agreement!.PublicKey : null), token).ConfigureAwait(false);
 
                 byte[]? modeSecret = handshake.Mode == IpcHandshakeMode.Custom ? Authenticate(() => handshake.Authenticator!.GetSessionSecret(clientContext)) : key;
                 EnableIntegrity(chosen!.Value, hostSecret, transcript, modeSecret, isHost: true, encrypted, agreed);
                 _peerMaxMessageSize = hello.MaxMessageSize;
             },
             cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>The host's proof in the pinned-host-key handshake: its public key, its agreement key and its signature.</summary>
+    private static byte[] SignPinnedProof(IpcHostKey key, byte[] helloPayload, byte[] hostNonce, byte[] agreementKey)
+    {
+        byte[] signature = key.SignHash(HandshakeCrypto.PinnedHostHash(helloPayload, hostNonce, key.PublicKeyBytes, agreementKey));
+        return Handshake.EncodePinnedProof(key.PublicKeyBytes, agreementKey, signature);
+    }
+
+    /// <summary>
+    /// Client side of the pinned-host-key handshake: checks that the host's key is pinned and that it signed this
+    /// handshake. Returns the host's agreement key.
+    /// </summary>
+    private byte[] CheckPinnedHost(IpcHandshake handshake, byte[] hello, HelloAckMessage ack)
+    {
+        string? failure = null;
+        (byte[] HostPublicKey, byte[] AgreementKey, byte[] Signature)? parts = Handshake.DecodePinnedProof(ack.Auth);
+        if (parts is not { } p)
+        {
+            failure = "its proof is malformed or uses an unknown algorithm";
+        }
+        else if (!handshake.IsPinned(p.HostPublicKey))
+        {
+            failure = $"its key {IpcHostKey.ToFingerprint(p.HostPublicKey)} is not pinned";
+        }
+        else if (!IsValidPoint(p.HostPublicKey) || !IpcHostKey.Verify(p.HostPublicKey, HandshakeCrypto.PinnedHostHash(hello, ack.Nonce, p.HostPublicKey, p.AgreementKey), p.Signature))
+        {
+            failure = "its signature is wrong";
+        }
+
+        if (failure is not null)
+        {
+            _logger.Write(IpcLogLevel.Warning, IpcEventIds.HandshakeProofFailed, $"Host {Peer} failed the PinnedHostKey proof: {failure}.");
+            throw new IpcHandshakeException($"The host failed the PinnedHostKey proof: {failure}.");
+        }
+
+        return parts!.Value.AgreementKey;
+
+        static bool IsValidPoint(byte[] key)
+        {
+            try
+            {
+                KeyAgreement.CheckPoint(key);
+                return true;
+            }
+            catch (IpcProtocolViolationException)
+            {
+                return false;
+            }
+        }
     }
 
     /// <summary>Runs custom authenticator code. Its exceptions become handshake failures.</summary>

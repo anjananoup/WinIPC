@@ -34,7 +34,7 @@ v1 ships only what is needed for secure, AOT-safe IPC between Windows apps. Ever
 | Four message types: Event, Request, Command, Stream (with file transfer) | Activation (URI, registered exe, `IActivator`) |
 | Security settings, presets and baseline protections (§4) | Secure handle passing |
 | `PeerIdentity`, allowed-app rules, client checks of the host (§5.1–5.2) | Broker mode (broadcast without a dedicated host) |
-| Handshake modes `OsIdentity`, `ParentChild`, `PreSharedKey`, `Custom` | Handshake mode `PinnedHostKey` |
+| Handshake modes `OsIdentity`, `ParentChild`, `PreSharedKey`, `Custom` | Handshake mode `PinnedHostKey` (done) |
 | Per-frame tags (AES-GCM or HMAC), sequence numbers, process liveness check, sender stamping (§5.3) | Payload encryption (AES-GCM, done: `Security.Encryption`) |
 | Permissions per action, topic and stream | Client process hardening helper |
 | Logging (`IIpcLogger`), audit sink, lifecycle events, rate limits, configuration validation | Source generator for typed handlers and clients |
@@ -221,14 +221,14 @@ Trust is tied to the **connection and a session key**, never to a PID.
 |---|---|---|
 | `OsIdentity` | OS identity only. After the checks pass, the host sends a random session key over the pipe. | Default; service hosts |
 | `ParentChild` | A one-time secret passed through an **inherited handle** to a process the host starts | Host-owned helper processes (strongest) |
-| `PinnedHostKey` *(v2)* | The client verifies the host's ECDsa signature over its nonce and the handshake transcript | Clients that must avoid fake hosts |
+| `PinnedHostKey` | The client verifies the host's ECDSA P-256 signature over its Hello, the host nonce and a fresh ECDH key; the ECDH secret goes into the session key | Clients that must avoid fake hosts |
 | `PreSharedKey` | Mutual HMAC challenge with a key provisioned at install time | Several apps from one vendor |
 | `Custom` | `IHandshakeAuthenticator` | Anything else |
 
 Every mode uses nonces from both sides, a deadline, the agreement step from §4.4, and binds the transcript to the session key.
 
 **As implemented (Phase 3b).**
-- `options.Security.Handshake`: `IpcHandshake.OsIdentity` (default), `PreSharedKey(key)`, `ParentChild()`, `Custom(IIpcHandshakeAuthenticator)`. `options.Security.MessageIntegrity`: `Auto` (default), `AesGcm`, `Hmac` or `None`. Hello carries both. If the mode differs from the host's, or the integrity settings can't agree (PROTOCOL.md §4 has the table), the host answers with a settings-mismatch status and the client gets `IpcSecurityMismatchException`. `Auto` only chooses between AES-GCM and HMAC, never `None`.
+- `options.Security.Handshake`: `IpcHandshake.OsIdentity` (default), `PreSharedKey(key)`, `ParentChild()`, `Custom(IIpcHandshakeAuthenticator)`, and (v2) `HostKey(IpcHostKey)` on the host with `PinnedHostKey(publicKeys)` or `PinnedHostKeyFingerprints(...)` on the client. `IpcHostKey` wraps a P-256 `ECDsa` (for example a non-exportable certificate key) or a generated key saved with `ExportPrivateKey()`. `options.Security.MessageIntegrity`: `Auto` (default), `AesGcm`, `Hmac` or `None`. Hello carries both. If the mode differs from the host's, or the integrity settings can't agree (PROTOCOL.md §4 has the table), the host answers with a settings-mismatch status and the client gets `IpcSecurityMismatchException`. `Auto` only chooses between AES-GCM and HMAC, never `None`.
 - The host proves itself first (keyed modes), so a fake host learns nothing about the client's key. Proofs are compared in constant time.
 - Parent-child: `host.PrepareChild()` creates a 32-byte secret and writes it into an inheritable anonymous pipe. `launch.ApplyTo(psi)` puts the handle number into the child's environment, and `launch.ChildStarted(pid)` binds the secret to that process ID. The child calls `UseParentSecret()`, which reads the secret and clears the variable. A secret works once, only for the bound PID, and expires after `ChildConnectTimeout` (60 s). A failed attempt doesn't burn it.
 - Liveness: on every inbound frame, a non-blocking wait on the peer's process handle (kept since the handshake). Frames arriving more than `PeerExitGracePeriod` (2 s) after the peer exited close the session with `PeerProcessExited`. Frames still in the pipe buffer from a normal exit are accepted. This can be turned off with `CheckPeerLiveness`.
@@ -636,4 +636,4 @@ Every phase above is implemented and merged. How the exit criteria came out:
 | 7 | Fuzzing in CI, benchmarks, protocol spec, threat model and review (5 findings fixed, see SECURITY.md §5) |
 
 ### v2 (after 1.0)
-Action registry and implicit routing, activation, secure handle passing, broker mode, `PinnedHostKey` handshake, client process hardening, MessagePack adapter, metrics and tracing hooks, batch file transfer.
+Action registry and implicit routing, activation, secure handle passing, broker mode, client process hardening, MessagePack adapter, metrics and tracing hooks, batch file transfer.
