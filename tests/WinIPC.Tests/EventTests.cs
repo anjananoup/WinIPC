@@ -346,10 +346,17 @@ public class EventTests
         await client.ConnectAsync();
         using IpcSubscription sub = await client.Events.SubscribeAsync("firehose", Str, (string _, IpcEventContext _) => { });
 
+        // The write loop batches queued frames (up to 64 KB) into its first, stalled write, so a fixed number of small
+        // events may never fill the queue past its limit. Publish until the consumer is cut off.
         transport.StallWrites = true;
-        for (int i = 0; i < 100 && !disconnected.Task.IsCompleted; i++)
+        var publishing = System.Diagnostics.Stopwatch.StartNew();
+        for (int i = 0; !disconnected.Task.IsCompleted && publishing.Elapsed < TimeSpan.FromSeconds(5); i++)
         {
             host.Events.Publish("firehose", "x", Str);
+            if (i % 100 == 99)
+            {
+                await Task.Delay(1);
+            }
         }
 
         Assert.Equal(IpcDisconnectReason.SlowConsumer, await disconnected.Task.WaitAsync(TimeSpan.FromSeconds(5)));
