@@ -193,6 +193,8 @@ Handle passing doesn't widen what Windows allows: the receiver pulls only from a
 | `StrictHandleChecks` | off | Invalid handle use crashes the process | Any handle bug ends the process | After testing |
 | `MicrosoftSignedImagesOnly` | off | Only Microsoft-signed images load | Your own native DLLs fail | Rarely; test first |
 
+Hardening protects against processes of the same user. It doesn't stop SYSTEM or an elevated administrator whose token has `SeDebugPrivilege` enabled, because that privilege bypasses every process DACL. Elevated CI runners and some admin tools run this way.
+
 **Broker mode** (`IpcBus`, `WindowsBusElection`; DESIGN.md §9.9):
 
 | Option | Behaviour | Risks | Use when |

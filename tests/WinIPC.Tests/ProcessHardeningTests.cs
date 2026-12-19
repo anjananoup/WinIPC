@@ -24,6 +24,73 @@ public class ProcessHardeningTests
     [DllImport("kernel32.dll", ExactSpelling = true)]
     private static extern int CloseHandle(IntPtr handle);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TokenPrivilege
+    {
+        public uint Count;
+        public uint LuidLow;
+        public int LuidHigh;
+        public uint Attributes;
+    }
+
+    [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern int OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+
+    [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern int DuplicateTokenEx(IntPtr token, uint access, IntPtr attributes, int level, int type, out IntPtr newToken);
+
+    [DllImport("advapi32.dll", EntryPoint = "LookupPrivilegeValueW", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern int LookupPrivilegeValue(string? system, string name, out long luid);
+
+    [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern int AdjustTokenPrivileges(IntPtr token, int disableAll, ref TokenPrivilege state, uint length, IntPtr previous, IntPtr returnLength);
+
+    [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern int SetThreadToken(IntPtr thread, IntPtr token);
+
+    [DllImport("advapi32.dll", ExactSpelling = true)]
+    private static extern int RevertToSelf();
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern IntPtr GetCurrentProcess();
+
+    /// <summary>
+    /// Runs <paramref name="check"/> on this thread while impersonating this process's own token with SeDebugPrivilege
+    /// disabled. Elevated CI runners hold that privilege enabled, and it bypasses every process DACL: the documented limit.
+    /// </summary>
+    private static void WithoutDebugPrivilege(Action check)
+    {
+        const uint TOKEN_DUPLICATE = 0x0002, TOKEN_QUERY = 0x0008, TOKEN_ADJUST_PRIVILEGES = 0x0020, TOKEN_IMPERSONATE = 0x0004;
+        Assert.NotEqual(0, OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, out IntPtr processToken));
+        IntPtr token = IntPtr.Zero;
+        try
+        {
+            // SecurityImpersonation = 2, TokenImpersonation = 2.
+            Assert.NotEqual(0, DuplicateTokenEx(processToken, TOKEN_IMPERSONATE | TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES, IntPtr.Zero, 2, 2, out token));
+            Assert.NotEqual(0, LookupPrivilegeValue(null, "SeDebugPrivilege", out long luid));
+            var state = new TokenPrivilege { Count = 1, LuidLow = (uint)luid, LuidHigh = (int)(luid >> 32), Attributes = 0 };
+            Assert.NotEqual(0, AdjustTokenPrivileges(token, 0, ref state, 0, IntPtr.Zero, IntPtr.Zero));   // succeeds even if not held
+            Assert.NotEqual(0, SetThreadToken(IntPtr.Zero, token));
+            try
+            {
+                check();
+            }
+            finally
+            {
+                _ = RevertToSelf();
+            }
+        }
+        finally
+        {
+            if (token != IntPtr.Zero)
+            {
+                _ = CloseHandle(token);
+            }
+
+            _ = CloseHandle(processToken);
+        }
+    }
+
     private static bool CanOpen(int pid, uint access)
     {
         IntPtr handle = OpenProcess(access, 0, (uint)pid);
@@ -85,13 +152,16 @@ public class ProcessHardeningTests
 
             Assert.Null(IpcProcessHardening.RestrictAccess(child.SafeHandle, null));
 
-            Assert.False(CanOpen(child.Id, PROCESS_DUP_HANDLE));
-            Assert.False(CanOpen(child.Id, PROCESS_VM_WRITE | PROCESS_VM_OPERATION));
-            Assert.False(CanOpen(child.Id, PROCESS_CREATE_THREAD));
+            WithoutDebugPrivilege(() =>
+            {
+                Assert.False(CanOpen(child.Id, PROCESS_DUP_HANDLE));
+                Assert.False(CanOpen(child.Id, PROCESS_VM_WRITE | PROCESS_VM_OPERATION));
+                Assert.False(CanOpen(child.Id, PROCESS_CREATE_THREAD));
 
-            // What WinIPC peers and the user still need: identity queries, waiting for exit, and ending it.
-            Assert.True(CanOpen(child.Id, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE));
-            Assert.True(CanOpen(child.Id, PROCESS_TERMINATE));
+                // What WinIPC peers and the user still need: identity queries, waiting for exit, and ending it.
+                Assert.True(CanOpen(child.Id, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE));
+                Assert.True(CanOpen(child.Id, PROCESS_TERMINATE));
+            });
         }
         finally
         {

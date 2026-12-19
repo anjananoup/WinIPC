@@ -190,9 +190,44 @@ static class SelfCheck
     [DllImport("kernel32.dll", ExactSpelling = true)]
     private static extern int CloseHandle(IntPtr handle);
 
-    /// <summary>Opens this process by PID (a real access check, unlike the pseudo-handle) for PROCESS_DUP_HANDLE.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TokenPrivilege
+    {
+        public uint Count;
+        public uint LuidLow;
+        public int LuidHigh;
+        public uint Attributes;
+    }
+
+    [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern int OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+
+    [DllImport("advapi32.dll", EntryPoint = "LookupPrivilegeValueW", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern int LookupPrivilegeValue(string? system, string name, out long luid);
+
+    [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern int AdjustTokenPrivileges(IntPtr token, int disableAll, ref TokenPrivilege state, uint length, IntPtr previous, IntPtr returnLength);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern IntPtr GetCurrentProcess();
+
+    /// <summary>
+    /// Opens this process by PID (a real access check, unlike the pseudo-handle) for PROCESS_DUP_HANDLE. SeDebugPrivilege
+    /// is disabled first: an elevated admin that holds it enabled bypasses every process DACL (a documented limit).
+    /// </summary>
     public static bool CanDuplicateHandles()
     {
+        if (OpenProcessToken(GetCurrentProcess(), 0x0020 /* TOKEN_ADJUST_PRIVILEGES */, out IntPtr token) != 0)
+        {
+            if (LookupPrivilegeValue(null, "SeDebugPrivilege", out long luid) != 0)
+            {
+                var state = new TokenPrivilege { Count = 1, LuidLow = (uint)luid, LuidHigh = (int)(luid >> 32), Attributes = 0 };
+                _ = AdjustTokenPrivileges(token, 0, ref state, 0, IntPtr.Zero, IntPtr.Zero);
+            }
+
+            _ = CloseHandle(token);
+        }
+
         IntPtr handle = OpenProcess(0x0040, 0, (uint)Environment.ProcessId);
         if (handle == IntPtr.Zero)
         {
