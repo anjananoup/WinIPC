@@ -30,7 +30,7 @@ v1 ships only what is needed for secure, AOT-safe IPC between Windows apps. Ever
 
 | In v1 | Moved to v2 |
 |---|---|
-| Named pipe transport plus in-memory transport (for tests) | Action registry and implicit routing |
+| Named pipe transport plus in-memory transport (for tests) | Action registry and implicit routing (done) |
 | Four message types: Event, Request, Command, Stream (with file transfer) | Activation (URI, registered exe, `IActivator`) |
 | Security settings, presets and baseline protections (§4) | Secure handle passing |
 | `PeerIdentity`, allowed-app rules, client checks of the host (§5.1–5.2) | Broker mode (broadcast without a dedicated host) |
@@ -425,7 +425,7 @@ completed: file =>   // ReceivedFile { Path, Size, Sha256, Sender, Duration }
 
 | # | Feature | Why |
 |---|---|---|
-| 1 | **Action registry and implicit routing** *(v2)* | Like Android's implicit intents: apps register which actions they handle, and a client sends to an action without knowing the host |
+| 1 | **Action registry and implicit routing** *(v2, done: §9.6)* | Like Android's implicit intents: apps register which actions they handle, and a client sends to an action without knowing the host |
 | 2 | **Activation** *(v2)* | Start the target through URI protocol activation, a registered exe or a custom `IActivator`, and queue messages until it connects |
 | 3 | **Secure handle passing** *(v2)* | Send file, event or shared-memory handles with `DuplicateHandle` into a verified peer. This covers rare zero-copy needs without a shared-memory transport. |
 | 4 | **Peer validation hooks** | `OnPeerConnecting(PeerIdentity) → Accept/Reject` |
@@ -510,6 +510,30 @@ Order order = await orders.GetAsync(42);
 - **Cost.** A generated call is the hand-written call: the same `SendAsync` with cached serializers, plus one `async` state machine for methods that unwrap the result.
 
 ---
+
+### 9.6 Action registry and implicit routing (v2)
+
+Apps claim actions in a registry; a client names the action and the router finds a running app that takes it. Nothing changes on the wire: the router connects to the chosen endpoint with an ordinary client and sends the action as usual.
+
+- **Registry** (`IIpcActionRegistry`: `Register`, `Unregister`, `Find`). An `IpcActionRegistration` holds the action, the endpoint, an app name, a priority, properties, and (set by the store) the scope and registration time.
+  - `WindowsActionRegistry.CurrentUser` and `.Machine` store entries under `Software\WinIPC\Actions` in HKCU or HKLM. `.All` reads both.
+  - Key names are SHA-256 of the action and endpoint: registry names are case-insensitive and can't hold every character, while actions are case-sensitive. The names are stored as values and checked on read, and entries that don't match are skipped.
+  - Reads are bounded: 256 entries per action, 32 properties, 4 KB values. The 64-bit view is used, so 32-bit and 64-bit processes agree.
+  - `InMemoryActionRegistry` is for tests and single-process apps.
+- **Advertising.** `IpcHostBuilder.Advertise(registry, [options], actions…)` registers in `StartAsync`, once the endpoint is listening, and removes the entries on `StopAsync` or `Dispose` unless `KeepAfterStop` is set.
+  - A registry error stops the start and removes what was already registered.
+  - An action without a handler is logged.
+  - Installers can call `Register` directly for permanent, machine-wide entries.
+- **Routing.** `IpcActionRouter(registry, clientFactory, options)`:
+  - `Resolve` filters with `Filter`, then orders with `Order`. The default order is priority, then machine before user, then older before newer (so a newcomer can't displace an app by registering later), then endpoint.
+  - `SendAsync` and `SendCommandAsync` try candidates in order and use the first that connects within `CandidateTimeout` (2 s) and passes the factory client's checks (`TrustHosts`, handshake).
+  - A request answered `NotFound` (a stale registration) moves on to the next candidate.
+  - `SendCommandToAllAsync` sends to every reachable app.
+  - `ConnectAsync` returns the chosen client, for events and files.
+  - Connections are cached per endpoint and remade when they drop. A request in flight when a connection drops isn't resent.
+  - The message is serialized once, so retries and fan-out reuse the bytes, and an `IpcPayload` is taken once.
+  - Failures throw `IpcRoutingException`, listing each candidate and why it was skipped. Log IDs are 10000–10003.
+- **Security.** A registry entry is a claim, not a credential. Every process of the user can write HKCU, so trust comes from the client factory's `TrustHosts` rules or a `PinnedHostKey` handshake, which run on every connect; candidates that fail them are skipped before any message is sent. Only administrators can write HKLM, and `Filter = r => r.Scope == IpcActionScope.Machine` limits privileged actions to those entries. AppContainer apps usually can't read the registry and should use an explicit endpoint.
 
 ## 10. Frame format (v1)
 
@@ -636,4 +660,4 @@ Every phase above is implemented and merged. How the exit criteria came out:
 | 7 | Fuzzing in CI, benchmarks, protocol spec, threat model and review (5 findings fixed, see SECURITY.md §5) |
 
 ### v2 (after 1.0)
-Action registry and implicit routing, activation, secure handle passing, broker mode, client process hardening, MessagePack adapter, metrics and tracing hooks, batch file transfer.
+Activation, secure handle passing, broker mode, client process hardening, MessagePack adapter, metrics and tracing hooks, batch file transfer.

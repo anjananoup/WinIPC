@@ -178,3 +178,24 @@ public class IpcSecurityMismatchException : IpcHandshakeException
     {
     }
 }
+
+/// <summary>No registered app could take an action: none is registered, or none was running and trusted (<c>IpcActionRouter</c>).</summary>
+public class IpcRoutingException : IpcException
+{
+    /// <summary>Creates an exception.</summary>
+    public IpcRoutingException()
+    {
+    }
+
+    /// <summary>Creates an exception with a message.</summary>
+    public IpcRoutingException(string message)
+        : base(message)
+    {
+    }
+
+    /// <summary>Creates an exception with a message and an inner exception.</summary>
+    public IpcRoutingException(string message, Exception innerException)
+        : base(message, innerException)
+    {
+    }
+}

@@ -85,4 +85,12 @@ public static class IpcEventIds
     public const int StreamRejected = 9004;
     /// <summary>A stream handler (decide or completed callback) threw an exception.</summary>
     public const int StreamHandlerFailed = 9005;
+    /// <summary>An action was routed to a registered app (<c>IpcActionRouter</c>).</summary>
+    public const int ActionRouted = 10000;
+    /// <summary>A registered app was skipped while routing an action: not running, not trusted, or without a handler.</summary>
+    public const int ActionCandidateSkipped = 10001;
+    /// <summary>No registered app could take an action.</summary>
+    public const int ActionNotRouted = 10002;
+    /// <summary>A host added or removed its action registrations.</summary>
+    public const int ActionsAdvertised = 10003;
 }

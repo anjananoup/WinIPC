@@ -27,6 +27,7 @@ Release candidate for 1.0. **All v1 phases (0–7) are done**:
 - **Events:** topics with per-topic access, sticky values, slow-consumer policies and rate limits.
 - **File transfer:** a separate stream connection, 2 MB chunks, flow control, SHA-256 verification, safe file names, overwrite policies, resume.
 - **Adapters:** System.Text.Json (source-generated), Protobuf and Microsoft.Extensions.Logging.
+- **Implicit routing:** hosts advertise actions in a registry (the Windows registry, per user or machine-wide), and `IpcActionRouter` sends to an action without knowing the endpoint.
 - **Hardening:** fuzzing in CI, benchmarks, a wire protocol spec and a security review.
 
 | Package | Contents |
@@ -100,6 +101,26 @@ string text = await greeter.GreetAsync("Ada");                            // thr
 ```
 
 Return `Task<IpcResult<T>>` instead to get failures as values. The implementation doesn't see the caller; register an action by hand when the handler needs `ctx.Sender`. See docs/DESIGN.md §9.5.
+
+### Sending to an action (implicit routing)
+
+Like Android's implicit intents, a client can name an action and let WinIPC find the app that handles it:
+
+```csharp
+// Host: register the action for this endpoint while the host runs.
+IpcHost host = new IpcHostBuilder("contoso.printer").UseNamedPipes()
+    .Advertise(WindowsActionRegistry.CurrentUser, "com.contoso.print")
+    .Build();
+
+// Client: find a running, trusted app for the action and send to it.
+using var router = new IpcActionRouter(WindowsActionRegistry.All, r => new IpcClientBuilder(r.Endpoint)
+    .UseNamedPipes()
+    .TrustHosts(rules => rules.Publisher(ContosoCertThumbprint))   // registrations are claims: check who answers
+    .Build());
+IpcResult<string> result = await router.SendAsync("com.contoso.print", "report.pdf", IpcSerializers.Utf8String, IpcSerializers.Utf8String);
+```
+
+Apps that aren't running, aren't trusted, or have no handler are skipped. `SendCommandToAllAsync` reaches every registered app. See docs/DESIGN.md §9.6.
 
 ## Build and test
 

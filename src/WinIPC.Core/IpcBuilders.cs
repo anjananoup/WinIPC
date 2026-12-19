@@ -59,6 +59,51 @@ public sealed class IpcHostBuilder
         return this;
     }
 
+    /// <summary>
+    /// Registers <paramref name="actions"/> for this host's endpoint in <paramref name="registry"/> when the host starts,
+    /// and removes them when it stops, so <see cref="IpcActionRouter"/> clients find it without knowing the endpoint.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>Behaviour:</b> registration happens in <see cref="IpcHost.StartAsync"/>, after the endpoint is listening; if
+    /// it fails (for example, no write access to a machine-wide registry), the host stops and the error is thrown. An
+    /// action without a request or command handler at that point is logged as a warning.</para>
+    /// <para><b>Risks:</b> per-user registrations can be added by any process of the user, including for your actions, so
+    /// they announce, not authorize. Clients still decide whom to trust. For install-time, machine-wide registrations, an
+    /// installer can call <see cref="IIpcActionRegistry.Register"/> directly instead.</para>
+    /// </remarks>
+    public IpcHostBuilder Advertise(IIpcActionRegistry registry, params string[] actions)
+        => Advertise(registry, _ => { }, actions);
+
+    /// <summary>Like <see cref="Advertise(IIpcActionRegistry, string[])"/>, with settings for the registrations.</summary>
+    public IpcHostBuilder Advertise(IIpcActionRegistry registry, Action<IpcAdvertiseOptions> configure, params string[] actions)
+    {
+        if (registry is null)
+        {
+            throw new ArgumentNullException(nameof(registry));
+        }
+
+        if (configure is null)
+        {
+            throw new ArgumentNullException(nameof(configure));
+        }
+
+        if (actions is null || actions.Length == 0)
+        {
+            throw new ArgumentException("Name at least one action to advertise.", nameof(actions));
+        }
+
+        var options = new IpcAdvertiseOptions();
+        configure(options);
+        foreach (string action in actions)
+        {
+            // Checks the action name and the options now rather than at start.
+            new IpcActionRegistration(action, Endpoint) { AppName = options.AppName, Priority = options.Priority }.Validate();
+        }
+
+        Options.Advertisements.Add(new IpcAdvertisement(registry, options, (string[])actions.Clone()));
+        return this;
+    }
+
     /// <summary>Validates the settings and creates the host.</summary>
     public IpcHost Build()
     {

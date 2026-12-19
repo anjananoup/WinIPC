@@ -19,6 +19,8 @@ var logger = new ConsoleLogger();
 IIpcSerializer<SumRequest> SumJson = IpcJson.Serializer(SampleJson.Default.SumRequest);
 // For typed contracts: built-in serializers for string and byte[], System.Text.Json (source-generated) for the rest.
 IIpcSerializerResolver serializers = IpcJson.Resolver(SampleJson.Default);
+// Where the host advertises its actions: the user's registry across processes, an in-memory one for the demo.
+IIpcActionRegistry actions = mode == "demo" ? new InMemoryActionRegistry() : WindowsActionRegistry.CurrentUser;
 
 switch (mode)
 {
@@ -55,6 +57,7 @@ async Task<IpcHost> RunHostAsync(IIpcTransport transport, bool waitForEnter)
             o.AppName = "echo-host";
             o.Security.Encryption = IpcEncryption.Preferred; // encrypt when the client allows it too (it does, below)
         })
+        .Advertise(actions, "echo") // clients can find this host by its action (IpcActionRouter)
         .Build();
 
     host.Requests.Handle("echo", IpcSerializers.Utf8String, IpcSerializers.Utf8String,
@@ -121,6 +124,13 @@ async Task RunClientAsync(IIpcTransport transport)
 
     IGreeter greeter = new GreeterClient(client, serializers);
     Console.WriteLine($"[client] typed contract: {await greeter.GreetAsync("Ada")}, total {await greeter.TotalAsync(new SumRequest { Numbers = new[] { 5, 6 } })}");
+
+    // Implicit routing: name the action, not the endpoint.
+    using (var router = new IpcActionRouter(actions, r => new IpcClientBuilder(r.Endpoint).UseTransport(transport).Configure(o => o.AppName = "echo-router").Build()))
+    {
+        IpcResult<string> routed = await router.SendAsync("echo", "by action", IpcSerializers.Utf8String, IpcSerializers.Utf8String);
+        Console.WriteLine($"[client] routed by action: {routed.Value}");
+    }
 
     IpcResult<string> missing = await client.Requests.SendAsync("nope", "x", IpcSerializers.Utf8String, IpcSerializers.Utf8String);
     Console.WriteLine($"[client] unknown action: {missing.Status}");
