@@ -345,6 +345,7 @@ internal static class CodecTargets
     private static readonly byte[] Nonce = Enumerable.Range(1, 32).Select(i => (byte)i).ToArray();
     private static readonly byte[] KeyA = Enumerable.Repeat((byte)0xA5, 32).ToArray();
     private static readonly byte[] KeyB = Enumerable.Repeat((byte)0x5A, 32).ToArray();
+    private static readonly byte[] Point = new byte[] { 4 }.Concat(Enumerable.Range(1, 64).Select(i => (byte)i)).ToArray();
 
     public static readonly CodecTarget[] All =
     {
@@ -359,6 +360,9 @@ internal static class CodecTargets
         }, p => Handshake.DecodeHelloAck(p)),
         new("HelloProof", new[] { Handshake.EncodeProof(KeyA), Handshake.EncodeProof(Array.Empty<byte>()) }, p => Handshake.DecodeProof(p)),
         new("HelloDone", new[] { Handshake.EncodeDone(1, KeyB, string.Empty), Handshake.EncodeDone(0, Array.Empty<byte>(), "bad proof") }, p => Handshake.DecodeDone(p)),
+        new("HelloProofWithKey", new[] { Handshake.EncodeProof(KeyA, Point), Handshake.EncodeProof(Array.Empty<byte>(), Point) }, p => Handshake.DecodeProof(p, encrypted: true)),
+        new("HelloDoneWithKey", new[] { Handshake.EncodeDone(1, KeyB, string.Empty, Point), Handshake.EncodeDone(0, Array.Empty<byte>(), "bad proof") }, p => Handshake.DecodeDone(p, encrypted: true)),
+        new("PinnedHostProof", new[] { Handshake.EncodePinnedProof(Point, Point, new byte[64]) }, p => Handshake.DecodePinnedProof(p)),
         new("Result", new[] { ResultCodec.EncodeSuccess(new byte[] { 1, 2, 3 }), ResultCodec.EncodeFailure(IpcStatus.NotFound, 4, "no handler 'x'") }, p => ResultCodec.Decode(p)),
         new("EventSender", new[]
         {

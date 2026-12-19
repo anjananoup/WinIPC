@@ -204,7 +204,8 @@ public sealed class IpcHandshake
     /// frames afterwards. Clients are still admitted by OS identity (pipe access and peer rules), as in
     /// <see cref="OsIdentity"/>; this mode authenticates the host only.</para>
     /// <para><b>Risks:</b> the host is only as authentic as its private key is safe (see <see cref="IpcHostKey"/>).
-    /// Replacing the key means updating every client's pin, so pin the next key too before rotating.</para>
+    /// Replacing the key means updating every client's pin, so pin the next key too before rotating. Keep
+    /// <paramref name="key"/> undisposed while the host runs; handshakes fail once it is disposed.</para>
     /// <para><b>Availability:</b> the .NET 8 build, and the netstandard2.0 build on Windows once the named-pipe transport
     /// has been created (ECDH through CNG).</para>
     /// </remarks>
