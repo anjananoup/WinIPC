@@ -43,6 +43,13 @@ internal enum FrameKind : byte
     StreamResult = 57,
     StreamCancel = 58,
     StreamAbort = 59,
+
+    // 64-71: handle passing (Windows). The sender offers a handle; the receiver pulls it, or asks the sender to push it
+    // after proving it may (docs/PROTOCOL.md §11).
+    HandleOffer = 64,
+    HandleOfferResult = 65,
+    HandlePush = 66,
+    HandlePushResult = 67,
 }
 
 internal static class FrameKindExtensions
@@ -53,7 +60,8 @@ internal static class FrameKindExtensions
             or FrameKind.Goodbye or FrameKind.ProtocolError or FrameKind.HelloProof or FrameKind.HelloDone or FrameKind.Request or FrameKind.Response
             or FrameKind.Command or FrameKind.CommandAck
             or FrameKind.Subscribe or FrameKind.SubscribeAck or FrameKind.Unsubscribe or FrameKind.Publish or FrameKind.PublishAck or FrameKind.Event
-            or (>= FrameKind.StreamTicketRequest and <= FrameKind.StreamAbort) => true,
+            or (>= FrameKind.StreamTicketRequest and <= FrameKind.StreamAbort)
+            or (>= FrameKind.HandleOffer and <= FrameKind.HandlePushResult) => true,
         _ => false,
     };
 

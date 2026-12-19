@@ -120,6 +120,19 @@ public class IpcOptions
     /// </summary>
     public SynchronizationContext? HandlerSynchronizationContext { get; set; }
 
+    /// <summary>
+    /// The most handles received from the peer that may wait, not yet taken, per session. An offer beyond this is refused
+    /// with <see cref="IpcStatus.Busy"/>. Default 16; 1 to 1024. Only used when <see cref="IpcSecurityOptions.AcceptedHandles"/>
+    /// accepts handles.
+    /// </summary>
+    public int MaxPendingHandles { get; set; } = 16;
+
+    /// <summary>
+    /// How long a received handle waits to be taken before WinIPC closes it. Default 30 seconds. Handles still waiting
+    /// when the session ends are closed then.
+    /// </summary>
+    public TimeSpan PendingHandleTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
     /// <summary>Peer rules and per-action permissions. See <see cref="IpcSecurityOptions"/>.</summary>
     public IpcSecurityOptions Security { get; } = new IpcSecurityOptions();
 
@@ -162,6 +175,13 @@ public class IpcOptions
         {
             throw new ArgumentException("MaxChunksInFlight must be between 1 and 64, and MaxConcurrentIncomingStreams at least 1.");
         }
+
+        if (MaxPendingHandles < 1 || MaxPendingHandles > 1024)
+        {
+            throw new ArgumentException("MaxPendingHandles must be between 1 and 1024.");
+        }
+
+        RequirePositive(PendingHandleTimeout, nameof(PendingHandleTimeout));
 
         if (MaxConcurrentRequests < 1 || MaxQueuedCommands < 1 || MaxQueuedOutgoingFrames < 1 || MaxQueuedReceivedEvents < 1 || MaxQueuedReceivedEventBytes < 1 || MaxBufferedInboundBytes < 1)
         {

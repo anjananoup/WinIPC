@@ -169,6 +169,18 @@ Encryption costs little on top of the AES-GCM tag (see BENCHMARKS.md). It hides 
 | `PackagedApps(pfns)` | `CurrentUser` + packages | the listed packages | `OsIdentity` | `RequirePermission` |
 | `ParentChild()` | `CurrentUser` | none (the secret decides) | `ParentChild` | `RequirePermission` if children differ |
 
+**Handle passing** (`IpcSecurityOptions.AcceptedHandles`, `HandlePermission`, `IpcOptions.MaxPendingHandles`, `PendingHandleTimeout`; DESIGN.md §9.8, PROTOCOL.md §11):
+
+| Option | Behaviour | Risks | Use when |
+|---|---|---|---|
+| `AcceptedHandles = None` (default) | Every offer is refused with `Denied` | none | You don't pass handles |
+| `AcceptedHandles = File`, `SharedMemory`, … | Offers of these kinds are taken into a per-session table; the app takes them by token | The peer picks the object: a huge or changing file, memory it keeps writing, an event or mutex it can use to stall your code | Only the kinds you use |
+| `HandlePermission = "…"` | Only peers granted that permission may send handles | Peers admitted without rules, or by rules without `Grant`, hold every permission | **Recommended** with allowed-app rules |
+| `MaxPendingHandles` / `PendingHandleTimeout` | 16 / 30 s; untaken handles are closed | Higher values let a peer hold more kernel objects open in your process | Lower them for hosts with many clients |
+| Sharing (`Share…Async`) | The peer gets a copy with only the access you choose; read-only by default | A writable share lets the peer change the file or memory; a signal right lets it set your event | Share the least access; prefer read-only |
+
+Handle passing doesn't widen what Windows allows: the receiver pulls only from a sender it can already open with `PROCESS_DUP_HANDLE`, and a push is accepted only from a sender that proves it can reach into the receiver, a right that already lets it do far more (limit 1). A forged push naming one of the receiver's own handles is refused without the value being used. A process that denies `PROCESS_DUP_HANDLE` to others (a hardened or protected process) can't be pulled from or pushed into; between two such processes sharing fails with `HandleTransferFailed`. Treat data read through a received handle as untrusted: copy shared memory out before validating it, because a writable peer can change it between your check and your use.
+
 ## 5. Security review, Phase 7
 
 The review covered the protocol layer, handshake and key schedule, session state machine, stream protocol and file handling, the named-pipe transport, resource limits, and logging. Every fix has a regression test that fails without it.

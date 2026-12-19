@@ -97,4 +97,12 @@ public static class IpcEventIds
     public const int ActionAppActivated = 10004;
     /// <summary>Starting an app for an action failed or was refused.</summary>
     public const int ActionActivationFailed = 10005;
+    /// <summary>A handle sent by the peer was received and is waiting to be taken.</summary>
+    public const int HandleReceived = 11000;
+    /// <summary>A handle offered by the peer was refused: kind not accepted, missing permission, wrong object type, failed push proof or too many pending.</summary>
+    public const int HandleRefused = 11001;
+    /// <summary>A received handle was closed because nobody took it in time, or the session ended.</summary>
+    public const int HandleExpired = 11002;
+    /// <summary>Sending a handle to the peer failed on this side.</summary>
+    public const int HandleSendFailed = 11003;
 }

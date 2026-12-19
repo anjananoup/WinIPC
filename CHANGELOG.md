@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Secure handle passing.** Pass a Windows handle to the peer of a named-pipe session.
+  - Supported kinds: a file on disk, shared memory (new `IpcSharedMemory`: unnamed sections with mapped views), an event, a mutex or a semaphore.
+  - The sender calls `session.ShareFileAsync(...)` (or `ShareMemoryAsync`, `ShareEventAsync`, `ShareMutexAsync`, `ShareSemaphoreAsync`; also on `IpcClient`), then sends the returned token in any message. The receiver calls `ctx.Session.TakeFile(token)` and the like.
+  - The receiver pulls the handle when Windows lets it open the sender. Otherwise a more privileged sender pushes it, after proving it can by signalling an unnamed event in the receiver. Messages never carry handle values.
+  - Every handle is checked on arrival: object type, exact access, file on disk, section size.
+  - Off by default: new `IpcSecurityOptions.AcceptedHandles` and `HandlePermission`, `IpcOptions.MaxPendingHandles` (16) and `PendingHandleTimeout` (30 s).
+  - New: `IpcHandleKinds`, `IpcSerializers.Int64`, error codes 20–23, log IDs 11000–11003, frame kinds 64–67.
+  - See docs/DESIGN.md §9.8, docs/PROTOCOL.md §11 and docs/SECURITY.md §4.
 - **Activation.** The router can start an app that handles an action when none is running.
   - A registration's `Activation` is `IpcActivation.Executable(path, args)` (absolute local paths only), `Uri(uri)` (shell protocol activation) or `Custom(text)`.
   - With `IpcActionRouterOptions.Activator`, the router starts the best candidate, waits up to `ActivationTimeout` (30 s) for it, then sends; concurrent calls start it once.

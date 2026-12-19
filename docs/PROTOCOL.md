@@ -77,6 +77,10 @@ The receiver checks the header before it allocates anything and closes the conne
 | 48 | StreamTicketRequest | C→H | – | new id | empty |
 | 49 | StreamTicket | H→C | – | request id, or 0 when the host asks the client to connect | Result whose body is a 32-byte ticket |
 | 50–59 | Stream* | stream connection | | transfer id | §7 |
+| 64 | HandleOffer | both | – | new id | §11 |
+| 65 | HandleOfferResult | both | – | offer id | Result (§11) |
+| 66 | HandlePush | both | – | new id | §11 |
+| 67 | HandlePushResult | both | – | push id | Result (§11) |
 
 A kind that arrives in the wrong direction is a protocol violation; for example, Event on the host or Subscribe on a client.
 
@@ -266,3 +270,35 @@ See DESIGN.md §4.3.
 ## 10. Versioning
 
 The `version` byte in every frame header, and the `version` field in Hello, are 1. A change that old peers can't parse gets a new version. A version-1 peer rejects other versions with a clear error instead of guessing. Additions that old peers can safely ignore use `features` bits, which both sides announce in the handshake.
+
+## 11. Handle passing (named pipes)
+
+Either side can pass a Windows handle (file, section, event, mutex or semaphore) to the other. Handle values are 32-bit on the wire (64-bit Windows sign-extends handle values, so they are valid in 32- and 64-bit processes alike). Before offering, the sender duplicates its handle into its own process with exactly the access it shares; that copy is what moves.
+
+**HandleOffer** payload, 19 bytes:
+
+| Offset | Field | Bytes | Notes |
+|---|---|---|---|
+| 0 | version | 1 | 1 |
+| 1 | kind | 1 | exactly one of File 1, SharedMemory 2, Event 4, Mutex 8, Semaphore 16 |
+| 2 | access | 4 | the copy's granted access mask |
+| 6 | value | 4 | the copy's handle value in the sender's process |
+| 10 | size | 8 | section size for SharedMemory (positive); 0 otherwise |
+| 18 | flags | 1 | bit 0: the sender can open the receiver with `PROCESS_DUP_HANDLE`; other bits 0 |
+
+The receiver checks its policy (accepted kinds, permission, pending limit) and answers with a **HandleOfferResult**, a Result (§6) whose success body is either:
+
+- `[1][token:8]`: the receiver opened the sender with `PROCESS_DUP_HANDLE` and duplicated `value` out of it (pull). Done.
+- `[2][pushId:8][challenge:4]`: the receiver can't pull, and the sender said it can push. `challenge` is an unnamed manual-reset event the receiver just created.
+
+For a push, the sender duplicates `challenge` out of the receiver with `EVENT_MODIFY_STATE` and signals it, then duplicates its copy into the receiver and sends **HandlePush**, 13 bytes: `[version=1][pushId:8][value:4]`, where `value` is the handle in the receiver's process. The receiver answers **HandlePushResult**, a Result whose success body is `[token:8]`.
+
+Rules for the receiver:
+
+- A push is accepted only if its challenge event is signalled. Only a process that can duplicate handles out of the receiver can reach an unnamed event, which is the same right a push needs. Until then the pushed value is not used in any way, so a peer can't make the receiver adopt one of its own handles. Each `pushId` works once and expires with `PendingHandleTimeout`.
+- Whatever arrives is checked against the offer: object type (`File`, `Section`, `Event`, `Mutant`, `Semaphore`), granted access equal to `access`, `FILE_TYPE_DISK` for files, and section size at least `size`. A mismatch is refused (`HandleRejected`, 22).
+- Accepted handles wait in a per-connection table under the token until the app takes them, `PendingHandleTimeout` passes, or the connection closes. Tokens are meaningful only on the connection that issued them.
+- Failures use status `Denied` with `HandleNotAccepted` (20) for policy, `Error` with `HandleTransferFailed` (21) when neither process can open the other, `Error`/`Denied` with `HandleRejected` (22), and `Busy` with `TooManyPendingHandles` (23). A malformed payload is a protocol violation. A transport without handle support answers `Denied`/`HandleNotAccepted`.
+
+Rules for the sender: it keeps its copy until the offer is answered, and if no answer comes (timeout, cancel) it keeps the copy until the connection closes, so the value can't be reused for another handle and pulled by mistake. When the receiver refuses a push, the sender closes the pushed handle in the receiver with `DUPLICATE_CLOSE_SOURCE`.
+
