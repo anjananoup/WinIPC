@@ -31,7 +31,7 @@ The security boundary is Windows' own: **user account plus integrity level** (pl
 
 ## 3. Known limits (by design)
 
-1. **Same-user, same-integrity code** can inject into either process and read the session key from memory. Use a service host, an elevated host, or AppContainer/MSIX clients for hard isolation (DESIGN.md §5.5).
+1. **Same-user, same-integrity code** can inject into either process and read the session key from memory. Use a service host, an elevated host, or AppContainer/MSIX clients for hard isolation (DESIGN.md §5.5). `IpcProcessHardening.Apply()` raises the bar (no handle duplication, memory writes or remote threads through the process object, safer DLL loading) but doesn't close this: thread objects, the app's files and code that runs before it stay reachable.
 2. **In OS-identity mode (the default), the session key's secret travels in clear** in HelloDone. Only the two pipe endpoints can read the pipe, so this is fine against everyone in §2 except a process that already holds a duplicate of the connection handle before the handshake finishes, and that is same-user code with handle-duplication rights (limit 1). Use `PreSharedKey`, `ParentChild` or `Security.Encryption` when the key must not be derivable from pipe bytes: an encrypted session also mixes an ECDH P-256 secret into the key (PROTOCOL.md §4).
 3. **Encryption is off by default.** Frames are authenticated, not encrypted, unless `Security.Encryption` is `Preferred` or `Required` on both sides. A local pipe is readable only by its endpoints and processes that can duplicate their handles. When encrypted, actions and payloads are hidden but frame headers are not: kind, sizes, timing, sequence and correlation numbers stay visible. Encryption doesn't help against limit 1 (code that reads either process's memory). Don't use WinIPC across machines (`AllowRemoteClients`) for confidential data without `Required` encryption plus a mode that authenticates the host (`PinnedHostKey`, `PreSharedKey` or `Custom`); ECDH alone doesn't stop an active man in the middle in OS-identity mode.
 4. **The default pipe DACL (`NamedPipeDefault`)** gives Everyone read access. That can't be used to send frames, but it is broader than needed. Prefer `CurrentUser()` or a preset.
@@ -180,6 +180,20 @@ Encryption costs little on top of the AES-GCM tag (see BENCHMARKS.md). It hides 
 | Sharing (`Share…Async`) | The peer gets a copy with only the access you choose; read-only by default | A writable share lets the peer change the file or memory; a signal right lets it set your event | Share the least access; prefer read-only |
 
 Handle passing doesn't widen what Windows allows: the receiver pulls only from a sender it can already open with `PROCESS_DUP_HANDLE`, and a push is accepted only from a sender that proves it can reach into the receiver, a right that already lets it do far more (limit 1). A forged push naming one of the receiver's own handles is refused without the value being used. A process that denies `PROCESS_DUP_HANDLE` to others (a hardened or protected process) can't be pulled from or pushed into; between two such processes sharing fails with `HandleTransferFailed`. Treat data read through a received handle as untrusted: copy shared memory out before validating it, because a writable peer can change it between your check and your use.
+
+**Process hardening** (`IpcProcessHardening.Apply(IpcHardeningOptions)`, WinIPC.Windows; DESIGN.md §9.10). Every step is independent and reported; none can be undone.
+
+| Option | Default | Behaviour | Risks | Use when |
+|---|---|---|---|---|
+| Not calling `Apply` (default) | – | The process keeps Windows' default DACL and DLL search order | Any process of the user can duplicate its handles, write its memory and start threads in it | Low-value processes |
+| `RestrictProcessAccess` | on | Others of the same user may only query, wait on and end the process | Breaks injecting tools and outside memory readers; WinIPC peers push handles instead of pulling | **Recommended** for clients holding keys, tokens or user data |
+| `SafeDllSearchOrder` | on | No DLL loading from the current directory or `PATH` | Code loading DLLs by name from elsewhere must use full paths | **Recommended** |
+| `BlockRemoteAndLowLabelImages`, `PreferSystem32Images` | on | Refuse network-share and low-label images; System32 first | An app shipping a private copy of a system DLL | **Recommended** |
+| `DisableExtensionPoints` | off | No AppInit DLLs, legacy hooks, LSPs or legacy IMEs | Breaks legacy input methods and some accessibility tools | Services and non-UI processes |
+| `StrictHandleChecks` | off | Invalid handle use crashes the process | Any handle bug ends the process | After testing |
+| `MicrosoftSignedImagesOnly` | off | Only Microsoft-signed images load | Your own native DLLs fail | Rarely; test first |
+
+Hardening protects against processes of the same user. It doesn't stop SYSTEM or an elevated administrator whose token has `SeDebugPrivilege` enabled, because that privilege bypasses every process DACL. Elevated CI runners and some admin tools run this way.
 
 **Broker mode** (`IpcBus`, `WindowsBusElection`; DESIGN.md §9.9):
 

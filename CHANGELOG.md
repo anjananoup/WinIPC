@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Client process hardening.** `IpcProcessHardening.Apply(IpcHardeningOptions)` (WinIPC.Windows) hardens the current process step by step and reports each step in `IpcHardeningResult`.
+  - On by default:
+    - a protected process DACL: other processes of the user can only query, wait on and end the process, and an `OWNER RIGHTS` entry keeps the DACL from being rewritten;
+    - a safe DLL search order;
+    - blocking remote and low-label images;
+    - System32 first for system DLL names.
+  - Off by default, since each can break apps: disabling extension points, strict handle checks, and Microsoft-signed images only.
+  - The Native AOT sample's new `harden` mode applies the defaults, checks the DACL and runs the demo; CI runs it on Windows.
+  - See docs/DESIGN.md §9.10 and docs/SECURITY.md §3–4.
 - **Broker mode.** `IpcBus` is a broadcast bus between apps with no dedicated host process.
   - Every member declares the same topics, subscribes and publishes.
   - An election picks one member to host the endpoint: `WindowsBusElection` (a named mutex, per session or machine-wide), or `InMemoryBusElection` for tests.
