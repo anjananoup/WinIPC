@@ -63,6 +63,8 @@ UiPath.Ipc is in the feature tables but isn't benchmarked: it isn't on nuget.org
 
 Same echo workload for every library over real named pipes. Host and client run in one process on a GitHub Actions `windows-latest` runner (4 CPUs, Windows 10.0.26100, .NET 8). Each library uses the defaults its README shows, with the exceptions listed below. The harness first does an unreported warm-up run, then measures each library twice and reports the second pass. The table gives the range over two such runs (`.github/workflows/comparison.yml`). Runner speed varies between runs, so compare rows, not these numbers with other tables.
 
+The WinIPC rows were measured on rc.2-era code (the pull requests that added each library). rc.3 doesn't slow down any measured path. It made event fan-out about 2× faster and added the pooled `IpcPayload` path. For rc.3's own figures, see BENCHMARKS.md, or re-run `.github/workflows/comparison.yml`.
+
 | Library | Setup | 1 KB p50 | 1 KB p99 | 64 KB p50 | 1 MB p50 | Throughput, 64 in flight (256 B) |
 |---|---|---|---|---|---|---|
 | **WinIPC** | defaults: handshake, peer checks, per-frame AES-GCM tag | 49–55 µs | 106–115 µs | 248–358 µs | 1.93 ms | **134,000–154,000/s** |
