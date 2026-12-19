@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -250,7 +251,9 @@ internal sealed class HandleExchange : IDisposable
 
     private byte[] Refuse(IpcSession session, IpcStatus status, int code, string message)
     {
-        _logger.Write(IpcLogLevel.Warning, IpcEventIds.HandleRefused, $"Refused a handle from {session.Peer}: {message}");
+        // Policy refusals are routine; a handle that doesn't match its offer, or an unproven push, suggests a hostile peer.
+        IpcLogLevel level = code == IpcErrorCodes.HandleRejected ? IpcLogLevel.Warning : IpcLogLevel.Information;
+        _logger.Write(level, IpcEventIds.HandleRefused, $"Refused a handle from {session.Peer}: {message}");
         return ResultCodec.EncodeFailure(status, code, message);
     }
 
@@ -298,7 +301,9 @@ internal sealed class HandleExchange : IDisposable
         SafeProcessHandle? receiver = null;
         try
         {
-            uint granted = HandleObjects.GrantedAccess(copy.DangerousGetHandle()) ?? access;
+            // The offer names the copy's real access, so the receiver's exact-access check compares like with like.
+            uint granted = HandleObjects.GrantedAccess(copy.DangerousGetHandle())
+                ?? throw new IOException("Reading the access of the handle to share failed.");
             receiver = _connection.OpenPeerForDuplication();
             byte[] offer = new byte[OfferLength];
             offer[0] = Version;
