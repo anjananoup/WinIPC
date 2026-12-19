@@ -1,8 +1,13 @@
-# WinIPC: Design (rev 5)
+# WinIPC: Design (rev 6)
 
 WinIPC is a Windows inter-process communication library for **.NET Standard 2.0** (with a **net8.0** target for AOT analyzers).
 One library supports both the **Host** and the **Client** role, with four separate message types: **Event** (broadcast), **Request** (await a response with a timeout), **Command** (one-way) and **Stream** (file transfer).
 It is designed to feel like Android Intents and Binder, and the library user controls the security.
+
+### Changes since rev 5 (1.0.0-rc.3)
+- **Most of v2 is implemented** (§0, §13): typed contracts from a source generator (§9.5), payload encryption (§4.2), the `PinnedHostKey` handshake (§5.4), the action registry with implicit routing (§9.6) and activation (§9.7), secure handle passing (§9.8), broker mode (§9.9) and the client process hardening helper (§9.10). Still planned: the MessagePack adapter, metrics and tracing hooks, and batch file transfer.
+- **v1 improvements after rc.2**: pooled messages (§9.3), faster event fan-out that meets the Phase 4 target (§9.4), a client event byte budget, AES-GCM on .NET Framework through CNG, verifiable builds, and a security options guide (SECURITY.md §3).
+- **Handshake feature bit 3** marks peers that understand handle-passing frames, so a newer peer never sends them to an older one (PROTOCOL.md §4).
 
 ### Changes since rev 4
 - **All v1 phases are implemented** (§13 has the status). The exact bytes are specified in [PROTOCOL.md](PROTOCOL.md), the threat model and review in [SECURITY.md](SECURITY.md), and measurements in [BENCHMARKS.md](BENCHMARKS.md).
@@ -32,13 +37,13 @@ v1 ships only what is needed for secure, AOT-safe IPC between Windows apps. Ever
 |---|---|
 | Named pipe transport plus in-memory transport (for tests) | Action registry and implicit routing (done) |
 | Four message types: Event, Request, Command, Stream (with file transfer) | Activation (URI, registered exe, `IIpcActivator`) (done) |
-| Security settings, presets and baseline protections (§4) | Secure handle passing |
-| `PeerIdentity`, allowed-app rules, client checks of the host (§5.1–5.2) | Broker mode (broadcast without a dedicated host) |
+| Security settings, presets and baseline protections (§4) | Secure handle passing (done) |
+| `PeerIdentity`, allowed-app rules, client checks of the host (§5.1–5.2) | Broker mode (broadcast without a dedicated host) (done) |
 | Handshake modes `OsIdentity`, `ParentChild`, `PreSharedKey`, `Custom` | Handshake mode `PinnedHostKey` (done) |
 | Per-frame tags (AES-GCM or HMAC), sequence numbers, process liveness check, sender stamping (§5.3) | Payload encryption (AES-GCM, done: `Security.Encryption`) |
-| Permissions per action, topic and stream | Client process hardening helper |
-| Logging (`IIpcLogger`), audit sink, lifecycle events, rate limits, configuration validation | Source generator for typed handlers and clients |
-| Serializer adapters: System.Text.Json source-gen and Protobuf | MessagePack adapter, metrics and tracing hooks, batch file transfer |
+| Permissions per action, topic and stream | Client process hardening helper (done) |
+| Logging (`IIpcLogger`), audit sink, lifecycle events, rate limits, configuration validation | Source generator for typed handlers and clients (done) |
+| Serializer adapters: System.Text.Json source-gen and Protobuf | MessagePack adapter, metrics and tracing hooks, batch file transfer (planned) |
 
 **Release gates for 1.0:** fuzzing of the frame parser, handshake and stream protocol; an independent security review; published benchmarks against H.Pipes and GrpcDotNetNamedPipes; a published wire protocol spec.
 
@@ -391,7 +396,7 @@ completed: file =>   // ReceivedFile { Path, Size, Sha256, Sender, Duration }
 - A disk-space check and the size limits run **before accepting**.
 - An overwrite policy: Fail, Overwrite or AutoRename (`report (1).pdf`).
 - Progress events and a completion callback on both sides.
-- Planned for v2: sending several files or a folder as one batch.
+- Still planned: sending several files or a folder as one batch.
 
 ### 8.5 As implemented (Phase 5)
 - **Stream connection.** One per session, opened lazily by the client when either side first sends a stream; the host asks for one with an unsolicited `StreamTicket` frame. Steps:
@@ -439,6 +444,8 @@ completed: file =>   // ReceivedFile { Path, Size, Sha256, Sender, Duration }
 | 12 | **In-memory transport** | Unit testing and samples |
 | 13 | **Broker mode** *(v2, done: §9.9)* | A system-wide bus with no dedicated host: a named mutex elects a broker, and another process takes over if it fails |
 | 14 | **Configuration validation** | `Build()` reports contradictory or likely-wrong settings |
+| 15 | **Typed contracts** *(v2, done: §9.5)* | `[IpcContract]` interfaces get a generated client proxy and handler registration; no reflection |
+| 16 | **Client process hardening** *(v2, done: §9.10)* | `IpcProcessHardening.Apply` restricts the process DACL and DLL loading, step by step and reported |
 
 ### 9.1 Logging interface
 ```csharp
@@ -461,7 +468,7 @@ Each adapter is its own package, so the core keeps no third-party dependencies.
 
 A serializer that throws on receive becomes `IpcErrorCodes.InvalidPayload`, as with the built-in serializers. The echo sample uses the JSON adapter, and CI publishes it with Native AOT and warnings treated as errors, which covers the "zero trim and AOT warnings" exit criterion.
 
-### 9.3 Pooled messages (after rc.2)
+### 9.3 Pooled messages (1.0.0-rc.3)
 Two opt-in ways keep large requests, responses and commands from allocating a new array per message:
 
 - **`IIpcBufferSerializer<T>`** extends `IIpcSerializer<T>` with `Serialize(T, IBufferWriter<byte>)`. Wherever a serializer is accepted, WinIPC checks for it (an interface check, so it stays AOT safe) and serializes into a buffer rented from `ArrayPool<byte>.Shared`. The write loop returns the buffer once the frame is written, or once the session drops it. The JSON and Protobuf adapters implement it. Deserializing was already copy-free: serializers read the receive buffer in place.
@@ -471,7 +478,7 @@ Two opt-in ways keep large requests, responses and commands from allocating a ne
 
 A 1 MB echo with `IpcPayload` allocates about 7 KB per call instead of about 2 MB, and runs in roughly half the time (BENCHMARKS.md). Events and stream messages still use `Serialize(T)`, because one event body is shared by every subscriber's queue.
 
-### 9.4 Receive path and event fan-out (after rc.2)
+### 9.4 Receive path and event fan-out (1.0.0-rc.3)
 Profiling 100 subscribers showed most of the cost was per delivery, not per event: tasks, closures and small arrays allocated on both ends for every subscriber. Four changes cut what each delivery allocates from about 1.56 KB to about 450 B:
 
 - **Buffered frame reader.** A session reads its stream through a 64 KB buffer rented from the pool (`FrameReader`). A frame already in the buffer, whole, is checked and parsed with no stream call, no task and no copy of its header, action or tag. One read usually brings many small frames. A frame larger than the buffer is read straight into its payload array, in slices hashed as they arrive. Only the payload array, or the pooled buffer, and the `Frame` object are allocated per frame. The reader owns everything read from the stream, so once the handshake starts nothing else reads it. The buffer goes back to the pool when the read loop ends.
@@ -481,7 +488,7 @@ Profiling 100 subscribers showed most of the cost was per delivery, not per even
 
 On a 4-core Linux VM over Unix domain sockets (in-process, so publisher, host and 100 clients share the CPUs), 100-subscriber fan-out went from about 2,500–3,100 to 4,000–6,400 events per second. BENCHMARKS.md has the Windows named-pipe numbers from CI.
 
-### 9.5 Typed contracts (source generator, after rc.2)
+### 9.5 Typed contracts (source generator, 1.0.0-rc.3)
 `WinIPC.Generators` is a Roslyn incremental source generator, shipped as its own package (an analyzer, no runtime DLL). It turns an interface marked `[IpcContract]` into code that uses only the existing public API, so it adds no reflection and no new wire format:
 
 ```csharp
@@ -743,10 +750,24 @@ Every phase above is implemented and merged. How the exit criteria came out:
 | Phase | Result |
 |---|---|
 | 0–3b | Met. CI is green on Windows (net8.0 and net48, real named pipes) and Linux, and the samples are published with Native AOT and warnings treated as errors |
-| 4 | 100 clients × 10k events delivered with no leaks (`EventLoadTests`). The sustained rate is below the 10k events/s target: fan-out to 100 subscribers on a 4-CPU machine with HMAC reaches about 5k events/s (0.5 M deliveries/s) over named pipes and in memory, and 9.2k events/s without HMAC. Per-subscriber HMAC is the main cost, because each session has its own key. See BENCHMARKS.md |
+| 4 | Met in 1.0.0-rc.3. 100 clients × 10k events delivered with no leaks (`EventLoadTests`). Fan-out to 100 subscribers on a 4-CPU CI runner reaches about 13k events/s (1.3 M deliveries/s) over named pipes with the default AES-GCM tags (§9.4). At rc.1 it was about 5k events/s with HMAC. See BENCHMARKS.md |
 | 5 | A 10 GB transfer verified end to end at about 350 MB/s with a flat ~70 MB working set (`WinIPC.Benchmarks transfer --size 10GB`); resume and path traversal tests pass |
 | 6 | Zero trim and AOT warnings with the JSON adapter in the AOT sample |
 | 7 | Fuzzing in CI, benchmarks, protocol spec, threat model and review (5 findings fixed, see SECURITY.md §5) |
 
-### v2 (after 1.0)
-Secure handle passing, broker mode, client process hardening, MessagePack adapter, metrics and tracing hooks, batch file transfer.
+### v2
+
+Done in 1.0.0-rc.3:
+
+| Item | Where |
+|---|---|
+| Source generator for typed handlers and clients | §9.5, package WinIPC.Generators |
+| Payload encryption (AES-GCM, net8.0 and CNG) | §4.2, PROTOCOL.md §5.1 |
+| `PinnedHostKey` handshake | §5.4, PROTOCOL.md §4 |
+| Action registry and implicit routing | §9.6 |
+| Activation | §9.7 |
+| Secure handle passing | §9.8, PROTOCOL.md §11 |
+| Broker mode | §9.9 |
+| Client process hardening helper | §9.10 |
+
+Still planned: a MessagePack adapter, metrics and tracing hooks (§9 row 7), and batch file transfer (§8).

@@ -14,7 +14,7 @@ Where a claim is a judgement rather than a measurement, it says so. Corrections 
 
 | Library | Version | Model | License |
 |---|---|---|---|
-| **WinIPC** | 1.0.0-rc.2 | Request, Command, Event (pub/sub), file Stream; host and client | MIT |
+| **WinIPC** | 1.0.0-rc.3 | Request, Command, Event (pub/sub), file Stream; host and client | MIT |
 | [H.Pipes](https://github.com/HavenDV/H.Pipes) | 15.0.0 | Typed messages over a pipe; server with many clients | MIT |
 | [StreamJsonRpc](https://github.com/microsoft/vs-streamjsonrpc) | 2.26.154 | JSON-RPC 2.0 over any stream, calls both ways | MIT |
 | [GrpcDotNetNamedPipes](https://github.com/cyanfish/grpc-dotnet-namedpipes) | 3.1.0 | gRPC (unary and streaming) over named pipes, without ASP.NET Core | Apache-2.0 |
@@ -46,11 +46,13 @@ UiPath.Ipc is in the feature tables but isn't benchmarked: it isn't on nuget.org
 | Limits server impersonation of the client | ✅ identification-only by default | ❌ | You create the pipe | Impersonation level available | ❌ | Impersonation supported | n/a |
 | OS-verified peer identity (PID, user, package, signer, image) | ✅ | Impersonated user name | ❌ | Client PID, `RunAsClient` | ❌ | Client identity | ❌ |
 | Allowlist of apps (package family, publisher, signed exe, hash) | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| Client verifies the host before sending | ✅ `TrustHosts` | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| Mutual authentication with a secret | ✅ pre-shared key, parent-child, custom | ❌ | ❌ | ❌ | ✅ zero-knowledge password (with encryption) | ❌ | ❌ |
+| Client verifies the host before sending | ✅ `TrustHosts`, or a pinned host key | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Mutual authentication with a secret | ✅ pre-shared key, parent-child, pinned host key, custom | ❌ | ❌ | ❌ | ✅ zero-knowledge password (with encryption) | ❌ | ❌ |
 | Per-message integrity, replay protection | ✅ AES-GCM or HMAC-SHA256 tags with sequence numbers | ❌ | ❌ | ❌ | Encryption when Zk is on | ❌ | ❌ |
+| Payload encryption | ✅ opt-in AES-256-GCM with an ECDH session key | ❌ | ❌ | ❌ | ✅ with Zk | ❌ | ❌ |
 | Per-action permissions, runtime revocation | ✅ | ❌ | ❌ | (your interceptors) | ❌ | ❌ | ❌ |
 | PID reuse and handle theft checks | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Process hardening helper (process DACL, DLL loading) | ✅ opt-in, step by step | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Resource limits against a hostile peer | ✅ sizes, byte budget, counts, rate limits, handshake limits | Partial | Partial | gRPC limits | Partial | Partial | ❌ |
 | Safe default serialization | ✅ you bring an AOT-safe serializer | ⚠️ README default is BinaryFormatter | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Fuzzed, published threat model | ✅ (SECURITY.md) | ❌ | Microsoft SDL process | ❌ | ❌ | ❌ | ❌ |
@@ -102,10 +104,12 @@ Not shown in the table: WinIPC's file streams move 400–550 MB/s over pipes wit
 |---|---|---|---|---|---|---|---|---|
 | Request/response with timeouts and cancellation | ✅ per call, per action, global | ❌ (DIY) | ✅ cancellation | ✅ deadlines | ❌ timeouts | ✅ | ✅ | ❌ |
 | One-way messages | ✅ with optional ack | ✅ | ✅ notifications | ❌ (empty reply) | ❌ | ✅ | ✅ | ✅ |
-| Broadcast / pub-sub | ✅ topics, access rules, sticky values, slow-consumer policies | Server loops over clients | ❌ | Server streaming | ❌ | ❌ | ✅ | ✅ (small messages) |
+| Broadcast / pub-sub | ✅ topics, access rules, sticky values, slow-consumer policies; a broker-elected bus with no dedicated host (`IpcBus`) | Server loops over clients | ❌ | Server streaming | ❌ | ❌ | ✅ | ✅ (small messages) |
 | File transfer | ✅ resumable, verified, safe names | ❌ | ❌ (streams via Nerdbank.Streams) | Client/server streaming (DIY) | ❌ | ✅ stream parameters | ❌ | ❌ |
 | Calls both ways | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ |
-| Typed interface proxies | ❌ (v2: source generator) | ❌ | ✅ | ✅ generated | ✅ | ✅ | ✅ | ❌ |
+| Send to an action without naming the host, start it if needed | ✅ action registry, routing, activation | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Pass Windows handles (files, shared memory, events) | ✅ checked on arrival | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Typed interface proxies | ✅ source generator, AOT-safe | ❌ | ✅ | ✅ generated | ✅ | ✅ | ✅ | ❌ |
 | Cross-language peers | Spec published (PROTOCOL.md), no other implementations | ❌ | ✅ any JSON-RPC peer | ✅ gRPC ecosystem (over pipes: few) | ❌ | Node.js, Python | ❌ | ❌ |
 | Logging hook | ✅ `IIpcLogger`, MEL adapter | Events | TraceSource | gRPC logging | ❌ | MEL | MEL | MEL |
 | Maturity | New (rc) | Mature, widely used | Mature, used inside Visual Studio | Stable | Long-lived | Used in UiPath products | Mature | Mature |
@@ -117,16 +121,18 @@ Not shown in the table: WinIPC's file streams move 400–550 MB/s over pipes wit
 - MSIX or service scenarios;
 - Native AOT on .NET 8+ with netstandard2.0 reach;
 - events and file transfer next to requests, without assembling several libraries;
+- Android-style routing: send to an action, and let the library find or start the app that handles it;
+- typed interface contracts without reflection;
 - high throughput with many calls in flight.
 
 **Choose something else when:**
-- you need typed interface proxies today: StreamJsonRpc, UiPath.Ipc, ServiceWire;
 - you need cross-language peers: StreamJsonRpc, or gRPC;
 - the lowest single-call latency matters more than security, concurrency and AOT: ServiceWire;
 - you need a dead-simple message channel between your own trusted apps: H.Pipes;
-- you need serverless broadcast of small messages: TinyIpc.
+- you need broadcast with no pipe at all, between processes that come and go constantly: TinyIpc. WinIPC's `IpcBus` always has one member hosting, and it hands over when that member exits.
 
 **Improvements this comparison points to for WinIPC:**
-1. ~~A pooled, copy-free request path for large payloads, plus a faster MAC option~~: done in rc.2 (pooled buffers, no-copy writes, AES-GCM tags), and after rc.2 `IIpcBufferSerializer<T>` and `IpcPayload` remove the last two copies (BENCHMARKS.md).
-2. Typed proxies through the planned source generator.
+1. ~~A pooled, copy-free request path for large payloads, plus a faster MAC option~~: done in rc.2 (pooled buffers, no-copy writes, AES-GCM tags), and in rc.3 `IIpcBufferSerializer<T>` and `IpcPayload` remove the last two copies (BENCHMARKS.md).
+2. ~~Typed proxies through the planned source generator~~: done in rc.3 (`[IpcContract]`, package WinIPC.Generators).
 3. ~~A license before the 1.0 release~~: MIT.
+4. Still open: metrics and tracing hooks, and a MessagePack adapter, which several of the other libraries use by default.

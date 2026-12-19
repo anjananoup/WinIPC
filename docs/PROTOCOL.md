@@ -107,6 +107,7 @@ HelloDone  H→C  [status:1][secretLen:u16][hostSecret][textLen:u16][reason]   +
   - Bit 0 (`0x1`, AES-GCM): the sender can use AES-GCM frame tags and, in Hello, the client accepts them.
   - Bit 1 (`0x2`, encryption): in Hello, the client allows encryption (setting `Preferred` or `Required`) and can do it; it is only set together with bit 0. In HelloAck, the host chose to encrypt the session (§5.1); `integrity` is then 2.
   - Bit 2 (`0x4`, encryption required): in Hello, the client refuses a session that isn't encrypted. It lets the host answer status 2 with a reason instead of the client failing later.
+  - Bit 3 (`0x8`, handle frames): the sender understands frame kinds 64–67 (§11) and answers them, even if only to refuse. Both sides always set it from 1.0.0-rc.3 on. Nothing sends those frames to a peer that didn't announce it, because older peers close the session on an unknown kind; the sender refuses locally with `Denied`/`HandleNotAccepted` instead.
 - `mode` is `IpcHandshakeMode`: 1 OS identity, 2 parent-child, 3 pre-shared key, 4 custom, 5 pinned host key. It must match the host's, or the host answers status 2. Hosts that predate mode 5 answer status 2 to it.
 - `integrity` is 0 none, 1 HMAC-SHA256 or 2 AES-GCM. In Hello it is what the client offers; in an accepted HelloAck it is what both sides use from now on. A client set to `Auto` offers 1 with feature bit 0. The host picks:
 
@@ -273,7 +274,7 @@ The `version` byte in every frame header, and the `version` field in Hello, are 
 
 ## 11. Handle passing (named pipes)
 
-Either side can pass a Windows handle (file, section, event, mutex or semaphore) to the other. Handle values are 32-bit on the wire (64-bit Windows sign-extends handle values, so they are valid in 32- and 64-bit processes alike). Before offering, the sender duplicates its handle into its own process with exactly the access it shares; that copy is what moves.
+Either side can pass a Windows handle (file, section, event, mutex or semaphore) to the other, if the other announced feature bit 3 in the handshake. Handle values are 32-bit on the wire (64-bit Windows sign-extends handle values, so they are valid in 32- and 64-bit processes alike). Before offering, the sender duplicates its handle into its own process with exactly the access it shares; that copy is what moves.
 
 **HandleOffer** payload, 19 bytes:
 
