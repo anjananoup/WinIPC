@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Broker mode.** `IpcBus` is a broadcast bus between apps with no dedicated host process.
+  - Every member declares the same topics, subscribes and publishes.
+  - An election picks one member to host the endpoint: `WindowsBusElection` (a named mutex, per session or machine-wide), or `InMemoryBusElection` for tests.
+  - When the broker exits, another member takes over, and the others reconnect and renew their subscriptions. Delivery is at most once.
+  - Configure it with `o.UseNamedPipes(...)`, then `ConfigureClient += c => c.TrustHosts(...)` and `ConfigureHost += h => h.AllowApps(...)`.
+  - The mutex grants only the current user, and a mutex created first by another account is refused.
+  - New: `IpcBus`, `IpcBusOptions`, `IIpcBusElection`, `InMemoryBusElection`, `WindowsBusElection`, `IpcBusScope`, log IDs 12000–12002.
+  - See docs/DESIGN.md §9.9 and docs/SECURITY.md §4.
 - **Secure handle passing.** Pass a Windows handle to the peer of a named-pipe session.
   - Supported kinds: a file on disk, shared memory (new `IpcSharedMemory`: unnamed sections with mapped views), an event, a mutex or a semaphore.
   - The sender calls `session.ShareFileAsync(...)` (or `ShareMemoryAsync`, `ShareEventAsync`, `ShareMutexAsync`, `ShareSemaphoreAsync`; also on `IpcClient`), then sends the returned token in any message. The receiver calls `ctx.Session.TakeFile(token)` and the like.

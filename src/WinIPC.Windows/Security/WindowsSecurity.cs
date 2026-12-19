@@ -173,9 +173,9 @@ internal static unsafe class WindowsSecurity
         => GetProcessTimes(process, out long created, out _, out _, out _) != 0 ? DateTimeOffset.FromFileTime(created) : null;
 
     /// <summary>The owner SID of a kernel object (for a pipe: the account that created it).</summary>
-    public static string? GetOwnerSid(SafeHandle handle)
+    public static string? GetOwnerSid(SafeHandle handle, int objectType = SE_FILE_OBJECT)
     {
-        if (GetSecurityInfo(handle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, out IntPtr owner, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out IntPtr descriptor) != ERROR_SUCCESS)
+        if (GetSecurityInfo(handle, objectType, OWNER_SECURITY_INFORMATION, out IntPtr owner, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out IntPtr descriptor) != ERROR_SUCCESS)
         {
             return null;
         }

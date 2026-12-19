@@ -105,4 +105,10 @@ public static class IpcEventIds
     public const int HandleExpired = 11002;
     /// <summary>Sending a handle to the peer failed on this side.</summary>
     public const int HandleSendFailed = 11003;
+    /// <summary>This bus member was elected broker and now hosts the bus endpoint.</summary>
+    public const int BusBrokerElected = 12000;
+    /// <summary>This bus member stopped being the broker.</summary>
+    public const int BusBrokerStepDown = 12001;
+    /// <summary>The elected broker couldn't host the bus endpoint (it retries), or a member couldn't reach the broker.</summary>
+    public const int BusBrokerUnavailable = 12002;
 }

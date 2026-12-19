@@ -27,6 +27,7 @@ Release candidate for 1.0. **All v1 phases (0–7) are done**:
 - **Events:** topics with per-topic access, sticky values, slow-consumer policies and rate limits.
 - **File transfer:** a separate stream connection, 2 MB chunks, flow control, SHA-256 verification, safe file names, overwrite policies, resume.
 - **Adapters:** System.Text.Json (source-generated), Protobuf and Microsoft.Extensions.Logging.
+- **Broker mode:** `IpcBus` broadcasts between apps with no dedicated host; a named mutex elects a broker, and another member takes over when it exits.
 - **Handle passing:** files, shared memory, events, mutexes and semaphores passed to the peer with least access, verified on arrival, off by default (`IpcHandles`, `IpcSharedMemory`).
 - **Implicit routing:** hosts advertise actions in a registry (the Windows registry, per user or machine-wide), and `IpcActionRouter` sends to an action without knowing the endpoint.
 - **Hardening:** fuzzing in CI, benchmarks, a wire protocol spec and a security review.
@@ -122,6 +123,24 @@ IpcResult<string> result = await router.SendAsync("com.contoso.print", "report.p
 ```
 
 Apps that aren't running, aren't trusted, or have no handler are skipped. `SendCommandToAllAsync` reaches every registered app. To start an app that isn't running, the host registers an activation (`o.Activation = IpcActivation.Executable(Environment.ProcessPath!, "--background")` with `o.KeepAfterStop = true`) and the router gets `Activator = WindowsActivator.Default`. See docs/DESIGN.md §9.6–9.7.
+
+### A bus without a host (broker mode)
+
+Every app runs the same code; one of them hosts the bus, and another takes over when it exits:
+
+```csharp
+using var bus = new IpcBus("contoso.updates", o =>
+{
+    o.UseNamedPipes(configurePipes: p => p.Access = PipeAccess.CurrentUser());
+    o.ConfigureClient += c => c.TrustHosts(rules => rules.Publisher(ContosoCertThumbprint));   // the broker is whoever won the election
+});
+bus.Topic("price");
+await bus.SubscribeAsync<string>("price", IpcSerializers.Utf8String, (price, ctx) => Console.WriteLine(price));
+await bus.StartAsync();
+await bus.PublishAsync("price", "42", IpcSerializers.Utf8String);
+```
+
+See docs/DESIGN.md §9.9.
 
 ### Passing handles
 
