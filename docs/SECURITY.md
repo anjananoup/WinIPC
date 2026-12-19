@@ -181,6 +181,18 @@ Encryption costs little on top of the AES-GCM tag (see BENCHMARKS.md). It hides 
 
 Handle passing doesn't widen what Windows allows: the receiver pulls only from a sender it can already open with `PROCESS_DUP_HANDLE`, and a push is accepted only from a sender that proves it can reach into the receiver, a right that already lets it do far more (limit 1). A forged push naming one of the receiver's own handles is refused without the value being used. A process that denies `PROCESS_DUP_HANDLE` to others (a hardened or protected process) can't be pulled from or pushed into; between two such processes sharing fails with `HandleTransferFailed`. Treat data read through a received handle as untrusted: copy shared memory out before validating it, because a writable peer can change it between your check and your use.
 
+**Broker mode** (`IpcBus`, `WindowsBusElection`; DESIGN.md §9.9):
+
+| Option | Behaviour | Risks | Use when |
+|---|---|---|---|
+| No `TrustHosts` on the bus client (default) | Members trust whichever process hosts the bus endpoint | A process that wins the election, or squats on the pipe name, reads every event and can inject events | Never for events that matter |
+| `ConfigureClient += c => c.TrustHosts(...)` | Members connect only to a broker that passes the rules | A rule that is too broad (any process of the user) admits any app of that user as broker | **Recommended**: pin your apps by signer or package |
+| `ConfigureHost += h => h.AllowApps(...)` | The broker admits only member apps | Without it, any process that can open the pipe can subscribe and publish | **Recommended** together with `TrustHosts` |
+| `WindowsBusElection` default descriptor | The mutex grants only the current user; a mutex owned by another account is refused | Any process of the same user can hold the mutex and stop the bus (no broker) | Same-user apps |
+| `IpcBusScope.Machine` with `mutexSddl` | Members in every session, such as a service and users' apps | Every account the descriptor grants can stop the bus | A machine-wide bus; grant only the accounts that take part |
+
+The election decides only who hosts; it carries no trust. A member that can't reach a trusted broker keeps retrying and logs `BusBrokerUnavailable` (12002).
+
 ## 5. Security review, Phase 7
 
 The review covered the protocol layer, handshake and key schedule, session state machine, stream protocol and file handling, the named-pipe transport, resource limits, and logging. Every fix has a regression test that fails without it.

@@ -17,6 +17,7 @@ internal static unsafe class SecurityNativeMethods
 
     public const uint SDDL_REVISION_1 = 1;
     public const int SE_FILE_OBJECT = 1;
+    public const int SE_KERNEL_OBJECT = 6;
     public const uint OWNER_SECURITY_INFORMATION = 0x1;
     public const uint DACL_SECURITY_INFORMATION = 0x4;
     public const uint LABEL_SECURITY_INFORMATION = 0x10;
@@ -45,6 +46,9 @@ internal static unsafe class SecurityNativeMethods
 
     [DllImport(Kernel32, ExactSpelling = true)]
     public static extern IntPtr GetCurrentThread();
+
+    [DllImport(Kernel32, EntryPoint = "CreateMutexW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    public static extern SafeWaitHandle CreateMutex(IntPtr attributes, int initialOwner, string name);
 
     [DllImport(Kernel32, ExactSpelling = true)]
     public static extern IntPtr GetCurrentProcess();

@@ -437,7 +437,7 @@ completed: file =>   // ReceivedFile { Path, Size, Sha256, Sender, Duration }
 | 10 | **Threading control** | Handlers can run on the UI `SynchronizationContext` or the thread pool, with configurable concurrency |
 | 11 | **Contract versioning** | Protocol version, capability flags and a version per action |
 | 12 | **In-memory transport** | Unit testing and samples |
-| 13 | **Broker mode** *(v2)* | A system-wide bus with no dedicated host: a named mutex elects a broker, and another process takes over if it fails |
+| 13 | **Broker mode** *(v2, done: §9.9)* | A system-wide bus with no dedicated host: a named mutex elects a broker, and another process takes over if it fails |
 | 14 | **Configuration validation** | `Build()` reports contradictory or likely-wrong settings |
 
 ### 9.1 Logging interface
@@ -584,6 +584,29 @@ long size = (await client.Requests.SendAsync("file.size", token, IpcSerializers.
 - **Off by default.** `Security.AcceptedHandles` is `None`; `HandlePermission` adds a permission check. `MaxPendingHandles` (16) and `PendingHandleTimeout` (30 s) bound what a peer can park in the receiver; untaken handles are closed then, and when the session ends.
 - **Shared memory** is an unnamed page-file section (`IpcSharedMemory.Create(size)`), reachable only through handles you pass. `Map(writable)` gives a view with a pointer, spans and a stream.
 - New: `IpcHandleKinds`, `IpcSerializers.Int64`, error codes 20–23, log IDs 11000–11003. The in-memory transport refuses offers.
+
+### 9.9 Broker mode (v2)
+
+`IpcBus` is a broadcast bus with no dedicated host process. Every member runs the same code:
+
+```csharp
+using var bus = new IpcBus("contoso.updates", o =>
+{
+    o.UseNamedPipes(configurePipes: p => p.Access = PipeAccess.CurrentUser());
+    o.ConfigureClient += c => c.TrustHosts(rules => rules.Publisher(ContosoCertThumbprint));
+    o.ConfigureHost += h => h.AllowApps(rules => rules.Publisher(ContosoCertThumbprint));
+});
+bus.Topic("price");
+await bus.SubscribeAsync<string>("price", IpcSerializers.Utf8String, (p, ctx) => Show(p));
+await bus.StartAsync();
+await bus.PublishAsync("price", "42", IpcSerializers.Utf8String);
+```
+
+- **Election.** `IIpcBusElection` picks the broker. `WindowsBusElection` uses a named mutex, `Local\WinIPC.Bus.<name>` (or `Global\` with `IpcBusScope.Machine`). The member that owns it hosts the endpoint `winipc.bus.<name>`, with the declared topics open to every member for publishing. When the broker's process exits, Windows abandons the mutex and a waiting member gets it. Each wait runs on its own thread, because a mutex belongs to the thread that acquired it. `InMemoryBusElection` does the same inside one process, for tests.
+- **Members.** Every member, the broker included, is a client of the endpoint. The client reconnects on its own after a failover and renews its subscriptions. `PublishAsync` waits up to `PublishWaitTimeout` (5 s) for a broker, and if the broker goes away mid-send it waits for the next one and tries once more.
+- **Delivery** is at most once. Events in flight when a broker exits are lost, members receive their own events, and sticky values start empty on a new broker.
+- **Security.** The broker is whoever wins the election, so members should check it with `TrustHosts`, and the broker should admit only member apps with `AllowApps`. The mutex gets a descriptor that gives only the current user access, and a mutex created first by another account is refused. A process that can hold the mutex can still stop the bus (denial of service), but with trusted-host rules it can't read or inject events.
+- New: `IpcBus`, `IpcBusOptions`, `IIpcBusElection`, `InMemoryBusElection`, `WindowsBusElection`, `IpcBusScope`, `IpcBusNamedPipes.UseNamedPipes`, log IDs 12000–12002.
 
 ## 10. Frame format (v1)
 
