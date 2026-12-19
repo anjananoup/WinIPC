@@ -217,7 +217,8 @@ public sealed class IpcActionRouter : IDisposable
     /// Sends a command to every registered app that handles <paramref name="action"/> and can be reached, like an Android
     /// broadcast intent. Apps that can't be reached are skipped and logged.
     /// </summary>
-    /// <returns>Each reached app with its result.</returns>
+    /// <returns>Each reached app with its result; empty when none could be reached.</returns>
+    /// <exception cref="IpcRoutingException">No app is registered for the action.</exception>
     public async Task<IReadOnlyList<KeyValuePair<IpcActionRegistration, IpcResult>>> SendCommandToAllAsync<T>(string action, T message, IIpcSerializer<T> serializer, bool requireAck = false, CancellationToken cancellationToken = default)
     {
         OutgoingBody body = Serialize(action, message, serializer);
@@ -342,7 +343,18 @@ public sealed class IpcActionRouter : IDisposable
             try
             {
                 await client.ConnectAsync(attempt.Token).ConfigureAwait(false);
-                connection.Client = client;
+                lock (_connections)
+                {
+                    if (_disposed)
+                    {
+                        // Dispose ran while this connect was in flight; it couldn't see this client.
+                        client.Dispose();
+                        throw new ObjectDisposedException(nameof(IpcActionRouter));
+                    }
+
+                    connection.Client = client;
+                }
+
                 return client;
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)

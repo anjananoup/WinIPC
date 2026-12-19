@@ -174,7 +174,10 @@ public sealed class IpcHost : IDisposable
                 }
 
                 advertisement.Registry.Register(registration);
-                _advertised.Add((advertisement, action));
+                lock (_advertised)
+                {
+                    _advertised.Add((advertisement, action));
+                }
             }
         }
 
