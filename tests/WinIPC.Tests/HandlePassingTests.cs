@@ -385,9 +385,11 @@ public class HandlePassingTests
         closed.Dispose();
         await Assert.ThrowsAnyAsync<Exception>(() => pair.Client.ShareEventAsync(closed));
 
+        // Clients refuse handles by default too: this one only configured the host side.
         using IpcSharedMemory memory = IpcSharedMemory.Create(64);
-        long token = (await pair.HostSession.ShareMemoryAsync(memory)).GetValueOrThrow();
-        _ = token;
+        IpcResult<long> toClient = await pair.HostSession.ShareMemoryAsync(memory);
+        Assert.Equal(IpcStatus.Denied, toClient.Status);
+        Assert.Equal(IpcErrorCodes.HandleNotAccepted, toClient.ErrorCode);
         Assert.Throws<ArgumentOutOfRangeException>(() => IpcSharedMemory.Create(0));
     }
 
