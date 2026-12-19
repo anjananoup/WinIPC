@@ -28,7 +28,7 @@ The work queue after 1.0.0-rc.2. A scheduled task checks this file every 5 hours
 9. [x] **Payload encryption.** (#23) An integrity mode that also encrypts payloads with AES-GCM (net8.0 and the CNG path), negotiated like `Auto`.
 10. [x] **`PinnedHostKey` handshake.** (#24) The client pins the host's public key; the host proves possession in the handshake.
 11. [x] **Action registry and implicit routing.** (#25) Resolve an action to a host without the caller naming the endpoint.
-12. [ ] **Activation.** Start the target when it isn't running (URI scheme, registered executable, or a custom `IActivator`).
+12. [~] **Activation.** (branch `step/activation`) Start the target when it isn't running (URI scheme, registered executable, or a custom `IActivator`).
 13. [ ] **Secure handle passing.** Send a Windows handle (file, section, event) to the peer by duplicating it into the peer's process, with permission checks.
 14. [ ] **Broker mode.** Broadcast between apps without a dedicated host process.
 15. [ ] **Client process hardening helper.** Opt-in mitigations for client processes (DLL search order, process mitigation policies).

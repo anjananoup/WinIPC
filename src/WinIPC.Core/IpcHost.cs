@@ -167,6 +167,7 @@ public sealed class IpcHost : IDisposable
                 {
                     AppName = advertisement.Options.AppName ?? (_options.AppName.Length == 0 ? null : _options.AppName),
                     Priority = advertisement.Options.Priority,
+                    Activation = advertisement.Options.Activation,
                 };
                 foreach (KeyValuePair<string, string> property in advertisement.Options.Properties)
                 {

@@ -120,7 +120,7 @@ using var router = new IpcActionRouter(WindowsActionRegistry.All, r => new IpcCl
 IpcResult<string> result = await router.SendAsync("com.contoso.print", "report.pdf", IpcSerializers.Utf8String, IpcSerializers.Utf8String);
 ```
 
-Apps that aren't running, aren't trusted, or have no handler are skipped. `SendCommandToAllAsync` reaches every registered app. See docs/DESIGN.md §9.6.
+Apps that aren't running, aren't trusted, or have no handler are skipped. `SendCommandToAllAsync` reaches every registered app. To start an app that isn't running, the host registers an activation (`o.Activation = IpcActivation.Executable(Environment.ProcessPath!, "--background")` with `o.KeepAfterStop = true`) and the router gets `Activator = WindowsActivator.Default`. See docs/DESIGN.md §9.6–9.7.
 
 ## Build and test
 

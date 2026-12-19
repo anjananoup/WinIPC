@@ -67,6 +67,12 @@ public sealed class IpcActionRegistration
     /// </summary>
     public int Priority { get; set; }
 
+    /// <summary>
+    /// How to start the app when it isn't running, or null if it can't be started (the default). Used by a router with an
+    /// <see cref="IIpcActivator"/>.
+    /// </summary>
+    public IpcActivation? Activation { get; set; }
+
     /// <summary>Where the registration is stored. Set by the registry when it reads the entry.</summary>
     public IpcActionScope Scope { get; set; }
 
@@ -108,7 +114,7 @@ public sealed class IpcActionRegistration
     /// <summary>A copy, so a registry can hand out entries without sharing them.</summary>
     public IpcActionRegistration Clone()
     {
-        var copy = new IpcActionRegistration(Action, Endpoint) { AppName = AppName, Priority = Priority, Scope = Scope, RegisteredAt = RegisteredAt };
+        var copy = new IpcActionRegistration(Action, Endpoint) { AppName = AppName, Priority = Priority, Activation = Activation, Scope = Scope, RegisteredAt = RegisteredAt };
         foreach (KeyValuePair<string, string> property in Properties)
         {
             copy.Properties[property.Key] = property.Value;

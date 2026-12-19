@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Activation.** The router can start an app that handles an action when none is running.
+  - A registration's `Activation` is `IpcActivation.Executable(path, args)` (absolute local paths only), `Uri(uri)` (shell protocol activation) or `Custom(text)`.
+  - With `IpcActionRouterOptions.Activator`, the router starts the best candidate, waits up to `ActivationTimeout` (30 s) for it, then sends; concurrent calls start it once.
+  - `WindowsActivator` runs executables without the shell and opens URIs through it. In elevated processes and services it refuses per-user entries, which any program of the user could have written.
+  - `IpcAdvertiseOptions.Activation`; `WindowsActionRegistry` stores activations.
+  - New: `IIpcActivator`, `IpcActivation`, `IpcActivationKind`, log IDs 10004–10005.
+  - See docs/DESIGN.md §9.7.
 - **Action registry and implicit routing.** Send to an action without knowing the host, like Android's implicit intents.
   - Hosts call `IpcHostBuilder.Advertise(registry, actions…)`: the actions are registered while the host runs, or kept with `KeepAfterStop`.
   - `IpcActionRouter` finds the registered apps, tries them in order (priority, machine-wide first, oldest first), skips any that aren't running, aren't trusted by the client's rules or have no handler, and reuses connections.

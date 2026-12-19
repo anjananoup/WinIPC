@@ -93,4 +93,8 @@ public static class IpcEventIds
     public const int ActionNotRouted = 10002;
     /// <summary>A host added or removed its action registrations.</summary>
     public const int ActionsAdvertised = 10003;
+    /// <summary>An app that handles an action was started because none was running.</summary>
+    public const int ActionAppActivated = 10004;
+    /// <summary>Starting an app for an action failed or was refused.</summary>
+    public const int ActionActivationFailed = 10005;
 }
