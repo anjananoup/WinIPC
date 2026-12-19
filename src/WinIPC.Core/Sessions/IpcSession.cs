@@ -150,6 +150,12 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     /// <summary>The per-frame MAC agreed in the handshake; stream connections use the same algorithm.</summary>
     internal IpcMessageIntegrity Integrity => _mac?.Integrity ?? IpcMessageIntegrity.None;
 
+    /// <summary>True when frames are encrypted (<see cref="IpcEncryption"/>).</summary>
+    internal bool Encrypted => _mac?.Encrypts == true;
+
+    /// <summary>How frames are protected, for logs: "AesGcm", "AesGcm, encrypted", "Hmac" or "None".</summary>
+    internal string Protection => Encrypted ? Integrity + ", encrypted" : Integrity.ToString();
+
     /// <summary>The largest message body the peer accepts.</summary>
     internal int PeerMaxMessageSize => _peerMaxMessageSize;
 
@@ -180,8 +186,10 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
 
                 IpcHandshake handshake = _options.Security.Handshake;
                 IpcMessageIntegrity integrity = _options.Security.MessageIntegrity;
+                IpcEncryption encryption = _options.Security.Encryption;
+                int features = IntegrityNegotiation.ClientFeatures(integrity, encryption);
                 byte[] clientNonce = HandshakeCrypto.RandomBytes(Handshake.NonceSize);
-                byte[] hello = Handshake.EncodeHello(new HelloMessage(FrameCodec.ProtocolVersion, _options.MaxMessageSize, IntegrityNegotiation.ClientFeatures(integrity), handshake.Mode, IntegrityNegotiation.ClientOffer(integrity), clientNonce, _options.AppName));
+                byte[] hello = Handshake.EncodeHello(new HelloMessage(FrameCodec.ProtocolVersion, _options.MaxMessageSize, features, handshake.Mode, IntegrityNegotiation.ClientOffer(integrity), clientNonce, _options.AppName));
                 await WriteDirectAsync(FrameKind.Hello, hello, token).ConfigureAwait(false);
 
                 Frame ackFrame = await ReadHandshakeFrameAsync(FrameKind.HelloAck, token).ConfigureAwait(false);
@@ -200,6 +208,19 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                 if (ack.Mode != handshake.Mode || !IntegrityNegotiation.ClientAccepts(integrity, ack.Integrity))
                 {
                     throw new IpcSecurityMismatchException($"The host uses {ack.Mode}/{ack.Integrity}; this client uses {handshake.Mode}/{integrity}.");
+                }
+
+                bool? encryptionOk = IntegrityNegotiation.ClientChecksEncryption(encryption, features, ack.Integrity, ack.Features, out bool encrypted);
+                if (encryptionOk is null)
+                {
+                    throw new IpcHandshakeException("The host chose encryption although this client didn't offer it with AES-GCM.");
+                }
+
+                if (encryptionOk == false)
+                {
+                    const string Reason = "This client requires encryption, and the host didn't encrypt the session (it has encryption off, can't do it, or is a WinIPC version without encryption).";
+                    _logger.Write(IpcLogLevel.Warning, IpcEventIds.SecurityMismatch, Reason);
+                    throw new IpcSecurityMismatchException(Reason);
                 }
 
                 // The host proves itself first, so a fake host learns nothing about our key.
@@ -226,17 +247,20 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                     IpcHandshakeMode.Custom => Authenticate(() => handshake.Authenticator!.CreateClientProof(clientContext)) ?? Array.Empty<byte>(),
                     _ => Array.Empty<byte>(),
                 };
-                await WriteDirectAsync(FrameKind.HelloProof, Handshake.EncodeProof(proof), token).ConfigureAwait(false);
+                // An encrypted session also agrees on a secret no handshake byte reveals (ephemeral ECDH).
+                using KeyAgreement? agreement = encrypted ? KeyAgreement.Create() : null;
+                await WriteDirectAsync(FrameKind.HelloProof, Handshake.EncodeProof(proof, agreement?.PublicKey), token).ConfigureAwait(false);
 
                 Frame doneFrame = await ReadHandshakeFrameAsync(FrameKind.HelloDone, token).ConfigureAwait(false);
-                (byte status, byte[] hostSecret, string text) = Handshake.DecodeDone(doneFrame.Payload);
+                (byte status, byte[] hostSecret, string text, byte[]? hostKey) = Handshake.DecodeDone(doneFrame.Payload, encrypted);
                 if (status != Handshake.Accepted)
                 {
                     throw new IpcHandshakeException("The host rejected the connection: " + text);
                 }
 
+                byte[]? agreed = agreement?.DeriveSecret(hostKey!);
                 byte[]? modeSecret = handshake.Mode == IpcHandshakeMode.Custom ? Authenticate(() => handshake.Authenticator!.GetSessionSecret(clientContext)) : handshake.Key;
-                EnableIntegrity(ack.Integrity, hostSecret, transcript, modeSecret, isHost: false);
+                EnableIntegrity(ack.Integrity, hostSecret, transcript, modeSecret, isHost: false, encrypted, agreed);
                 _peerMaxMessageSize = ack.MaxMessageSize;
                 PeerAppName = ack.Text;
             },
@@ -275,6 +299,22 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                     status = Handshake.RejectedMismatch;
                     reason = $"the host uses handshake {handshake.Mode} with integrity {integrity}; the client asked for {hello.Mode} with {hello.Integrity}.";
                     _logger.Write(IpcLogLevel.Warning, IpcEventIds.SecurityMismatch, $"Rejected {Peer}: {reason}");
+                }
+
+                bool encrypted = false;
+                if (reason is null)
+                {
+                    bool? encrypts = IntegrityNegotiation.HostEncrypts(_options.Security.Encryption, chosen!.Value, hello.Features, out string? encryptionReason);
+                    if (encrypts is null)
+                    {
+                        status = Handshake.RejectedMismatch;
+                        reason = encryptionReason;
+                        _logger.Write(IpcLogLevel.Warning, IpcEventIds.SecurityMismatch, $"Rejected {Peer}: {reason}");
+                    }
+                    else
+                    {
+                        encrypted = encrypts.Value;
+                    }
                 }
 
                 if (reason is null)
@@ -326,11 +366,12 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                     IpcHandshakeMode.Custom => Authenticate(() => handshake.Authenticator!.CreateHostProof(hostContext)) ?? Array.Empty<byte>(),
                     _ => Array.Empty<byte>(),
                 };
-                byte[] ack = Handshake.EncodeHelloAck(new HelloAckMessage(Handshake.Accepted, _options.MaxMessageSize, IntegrityNegotiation.LocalFeatures, handshake.Mode, chosen!.Value, hostNonce, hostProof, _options.AppName));
+                int ackFeatures = IntegrityNegotiation.LocalFeatures | (encrypted ? IntegrityNegotiation.FeatureEncryption : 0);
+                byte[] ack = Handshake.EncodeHelloAck(new HelloAckMessage(Handshake.Accepted, _options.MaxMessageSize, ackFeatures, handshake.Mode, chosen!.Value, hostNonce, hostProof, _options.AppName));
                 await WriteDirectAsync(FrameKind.HelloAck, ack, token).ConfigureAwait(false);
 
                 Frame proofFrame = await ReadHandshakeFrameAsync(FrameKind.HelloProof, token).ConfigureAwait(false);
-                byte[] proof = Handshake.DecodeProof(proofFrame.Payload);
+                (byte[] proof, byte[]? clientKey) = Handshake.DecodeProof(proofFrame.Payload, encrypted);
                 byte[] transcript = HandshakeCrypto.Hash(helloFrame.Payload, ack);
                 var clientContext = new IpcHandshakeContext(IpcPeerRole.Client, Peer, hello.Nonce, hostNonce, transcript);
                 bool clientOk = handshake.Mode switch
@@ -353,11 +394,14 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
                     throw new IpcHandshakeException($"The client failed the {handshake.Mode} proof.");
                 }
 
+                // The client's key is checked (a point on the curve) before anything is sent back.
+                using KeyAgreement? agreement = encrypted ? KeyAgreement.Create() : null;
+                byte[]? agreed = agreement?.DeriveSecret(clientKey!);
                 byte[] hostSecret = HandshakeCrypto.RandomBytes(Handshake.SecretSize);
-                await WriteDirectAsync(FrameKind.HelloDone, Handshake.EncodeDone(Handshake.Accepted, hostSecret, string.Empty), token).ConfigureAwait(false);
+                await WriteDirectAsync(FrameKind.HelloDone, Handshake.EncodeDone(Handshake.Accepted, hostSecret, string.Empty, agreement?.PublicKey), token).ConfigureAwait(false);
 
                 byte[]? modeSecret = handshake.Mode == IpcHandshakeMode.Custom ? Authenticate(() => handshake.Authenticator!.GetSessionSecret(clientContext)) : key;
-                EnableIntegrity(chosen!.Value, hostSecret, transcript, modeSecret, isHost: true);
+                EnableIntegrity(chosen!.Value, hostSecret, transcript, modeSecret, isHost: true, encrypted, agreed);
                 _peerMaxMessageSize = hello.MaxMessageSize;
             },
             cancellationToken).ConfigureAwait(false);
@@ -377,10 +421,13 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         }
     }
 
-    /// <summary>Derives the per-direction keys. Frames after the handshake carry a tag from here on, unless integrity is None.</summary>
-    private void EnableIntegrity(IpcMessageIntegrity integrity, byte[] hostSecret, byte[] transcript, byte[]? modeSecret, bool isHost)
+    /// <summary>
+    /// Derives the per-direction keys. Frames after the handshake carry a tag from here on, unless integrity is None, and
+    /// are encrypted when <paramref name="encrypted"/>.
+    /// </summary>
+    private void EnableIntegrity(IpcMessageIntegrity integrity, byte[] hostSecret, byte[] transcript, byte[]? modeSecret, bool isHost, bool encrypted, byte[]? agreedSecret)
     {
-        byte[] sessionKey = HandshakeCrypto.SessionKey(hostSecret, transcript, modeSecret);
+        byte[] sessionKey = HandshakeCrypto.SessionKey(hostSecret, transcript, modeSecret, agreedSecret);
         Volatile.Write(ref _sessionKey, sessionKey);
         if (integrity == IpcMessageIntegrity.None)
         {
@@ -388,7 +435,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         }
 
         (byte[] clientToHost, byte[] hostToClient) = HandshakeCrypto.DirectionKeys(sessionKey);
-        _mac = isHost ? FrameMac.Create(integrity, hostToClient, clientToHost) : FrameMac.Create(integrity, clientToHost, hostToClient);
+        _mac = isHost ? FrameMac.Create(integrity, encrypted, hostToClient, clientToHost) : FrameMac.Create(integrity, encrypted, clientToHost, hostToClient);
     }
 
     private async Task RunHandshakeAsync(Func<CancellationToken, Task> body, CancellationToken cancellationToken)
@@ -978,6 +1025,26 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     }
 
     /// <summary>
+    /// Writes a large frame of an encrypted session. Encryption rewrites the action and payload, and the payload may be the
+    /// caller's buffer or an event body shared by every subscriber, so the frame is copied into a pooled buffer and
+    /// encrypted there.
+    /// </summary>
+    private async Task WriteEncryptedFrameAsync(OutgoingFrame frame, CancellationToken token)
+    {
+        int size = FrameCodec.EncodedLength(frame.Action?.Length ?? 0, frame.PayloadLength, signed: true);
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(size);
+        try
+        {
+            int length = FrameCodec.EncodeInto(buffer, 0, frame.Kind, frame.Flags, ++_sendSequence, frame.CorrelationId, frame.TimeoutMs, frame.Action, frame.Prefix, frame.Payload, frame.PayloadOffset, frame.BodyLength, _mac);
+            await _stream.WriteAsync(buffer, 0, length, token).ConfigureAwait(false);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    /// <summary>
     /// Writes a frame larger than <see cref="CoalesceBytes"/> without copying its payload into a frame buffer: the header
     /// goes from a small pooled buffer, the payload straight from the caller's array, then the tag. With a MAC, the payload
     /// goes out in <see cref="WriteSliceSize"/> slices and the next slice is hashed while the previous one is being written,
@@ -985,6 +1052,12 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
     /// </summary>
     private async Task WriteLargeFrameAsync(OutgoingFrame frame, CancellationToken token)
     {
+        if (_mac is { Encrypts: true })
+        {
+            await WriteEncryptedFrameAsync(frame, token).ConfigureAwait(false);
+            return;
+        }
+
         int actionLength = frame.Action?.Length ?? 0;
         int prefixLength = frame.Prefix?.Length ?? 0;
         int headLength = FrameCodec.HeaderSize + actionLength + prefixLength;

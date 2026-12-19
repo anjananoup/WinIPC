@@ -35,7 +35,7 @@ v1 ships only what is needed for secure, AOT-safe IPC between Windows apps. Ever
 | Security settings, presets and baseline protections (§4) | Secure handle passing |
 | `PeerIdentity`, allowed-app rules, client checks of the host (§5.1–5.2) | Broker mode (broadcast without a dedicated host) |
 | Handshake modes `OsIdentity`, `ParentChild`, `PreSharedKey`, `Custom` | Handshake mode `PinnedHostKey` |
-| Per-frame tags (AES-GCM or HMAC), sequence numbers, process liveness check, sender stamping (§5.3) | Payload encryption (AES-GCM) |
+| Per-frame tags (AES-GCM or HMAC), sequence numbers, process liveness check, sender stamping (§5.3) | Payload encryption (AES-GCM, done: `Security.Encryption`) |
 | Permissions per action, topic and stream | Client process hardening helper |
 | Logging (`IIpcLogger`), audit sink, lifecycle events, rate limits, configuration validation | Source generator for typed handlers and clients |
 | Serializer adapters: System.Text.Json source-gen and Protobuf | MessagePack adapter, metrics and tracing hooks, batch file transfer |
@@ -108,7 +108,8 @@ Hosts and clients each pass their own security settings. The library provides th
 |---|---|---|
 | **PipeAccess**: who may open the pipe (enforced by Windows) | `NamedPipeDefault` (OS default permissions), `CurrentUser()`, `CurrentSession()` (logon SID), `Users(sids…)` (service hosts), `Sddl("…")`; modifiers `.AllowPackages(pfns…)` and `.MinimumIntegrity(level)` | `NamedPipeDefault` |
 | **PeerValidation**: which apps are accepted after connecting | `None`, `AllowedApps(rules…)` (§5.2), `Custom(IPeerValidator)` | `None` |
-| **MessageIntegrity**: checks on every frame | `None`, `Hmac` (HMAC-SHA256 plus sequence numbers), `AesGcm` (AES-GCM tags: net8.0, or Windows CNG on .NET Framework), `Auto` (AES-GCM if both sides support it, else HMAC); payload encryption is v2 | `Auto` |
+| **MessageIntegrity**: checks on every frame | `None`, `Hmac` (HMAC-SHA256 plus sequence numbers), `AesGcm` (AES-GCM tags: net8.0, or Windows CNG on .NET Framework), `Auto` (AES-GCM if both sides support it, else HMAC) | `Auto` |
+| **Encryption**: hide actions and payloads | `Off`, `Preferred` (encrypt with AES-256-GCM when both sides can), `Required` (refuse otherwise); keys mix in an ECDH P-256 secret (PROTOCOL.md §4, §5.1) | `Off` |
 | **Handshake**: how the peer proves itself | `OsIdentity`, `ParentChild`, `PinnedHostKey`, `PreSharedKey`, `Custom(IHandshakeAuthenticator)` | `OsIdentity` |
 
 Presets combine these for common situations:
@@ -635,4 +636,4 @@ Every phase above is implemented and merged. How the exit criteria came out:
 | 7 | Fuzzing in CI, benchmarks, protocol spec, threat model and review (5 findings fixed, see SECURITY.md §5) |
 
 ### v2 (after 1.0)
-Action registry and implicit routing, activation, secure handle passing, broker mode, `PinnedHostKey` handshake, AES-GCM encryption, client process hardening, MessagePack adapter, metrics and tracing hooks, batch file transfer.
+Action registry and implicit routing, activation, secure handle passing, broker mode, `PinnedHostKey` handshake, client process hardening, MessagePack adapter, metrics and tracing hooks, batch file transfer.

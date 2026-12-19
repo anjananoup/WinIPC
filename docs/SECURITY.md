@@ -30,8 +30,8 @@ The security boundary is Windows' own: **user account plus integrity level** (pl
 ## 3. Known limits (by design)
 
 1. **Same-user, same-integrity code** can inject into either process and read the session key from memory. Use a service host, an elevated host, or AppContainer/MSIX clients for hard isolation (DESIGN.md §5.5).
-2. **In OS-identity mode (the default), the session key's secret travels in clear** in HelloDone. Only the two pipe endpoints can read the pipe, so this is fine against everyone in §2 except a process that already holds a duplicate of the connection handle before the handshake finishes, and that is same-user code with handle-duplication rights (limit 1). Use `PreSharedKey` or `ParentChild` when the key must not be derivable from pipe bytes.
-3. **No encryption.** Frames are authenticated, not encrypted. A local pipe is readable only by its endpoints and processes that can duplicate their handles. Don't use WinIPC across machines (`AllowRemoteClients`) for confidential data. The default AES-GCM mode uses GCM only for the tag; payload encryption is on the v2 roadmap.
+2. **In OS-identity mode (the default), the session key's secret travels in clear** in HelloDone. Only the two pipe endpoints can read the pipe, so this is fine against everyone in §2 except a process that already holds a duplicate of the connection handle before the handshake finishes, and that is same-user code with handle-duplication rights (limit 1). Use `PreSharedKey`, `ParentChild` or `Security.Encryption` when the key must not be derivable from pipe bytes: an encrypted session also mixes an ECDH P-256 secret into the key (PROTOCOL.md §4).
+3. **Encryption is off by default.** Frames are authenticated, not encrypted, unless `Security.Encryption` is `Preferred` or `Required` on both sides. A local pipe is readable only by its endpoints and processes that can duplicate their handles. When encrypted, actions and payloads are hidden but frame headers are not: kind, sizes, timing, sequence and correlation numbers stay visible. Encryption doesn't help against limit 1 (code that reads either process's memory). Don't use WinIPC across machines (`AllowRemoteClients`) for confidential data without `Required` encryption plus a mode that authenticates the host (`PreSharedKey` or `Custom`); ECDH alone doesn't stop an active man in the middle in OS-identity mode.
 4. **The default pipe DACL (`NamedPipeDefault`)** gives Everyone read access. That can't be used to send frames, but it is broader than needed. Prefer `CurrentUser()` or a preset.
 5. **Event payloads and metadata are visible to every subscriber the topic allows.** Topics have their own access rules (`IpcTopicAccess`); a sensitive topic should use `Permission`.
 6. **File transfers trust the receiving app's decision.** A path the app chooses (`offer.Accept(path)`) is used as given. Only the sender's suggested name is sanitized.
@@ -72,7 +72,7 @@ Whatever you choose, require a permission for every action that reads private da
 
 | Option | Default | Risk when turned on | Recommendation |
 |---|---|---|---|
-| `AllowRemoteClients` | off (`PIPE_REJECT_REMOTE_CLIENTS`) | Reachable over SMB; frames are not encrypted, and the default handshake's key is derivable from wire bytes | Leave off; use TLS between machines |
+| `AllowRemoteClients` | off (`PIPE_REJECT_REMOTE_CLIENTS`) | Reachable over SMB; frames are not encrypted unless `Encryption` is on, and the default handshake's key is derivable from wire bytes unless encrypted | Leave off; use TLS between machines |
 | `AllowHostImpersonation` (client) | off (`SECURITY_IDENTIFICATION`) | The host, or a squatter on the name, can act as the client's user | Leave off unless the host impersonates on purpose and the client uses `TrustHosts` |
 | `AllowSharedPipeName` | off (`FILE_FLAG_FIRST_PIPE_INSTANCE`) | Clients may reach a process that took the name first, unnoticed | Leave off; if needed, clients must use `TrustHosts` |
 
@@ -114,6 +114,16 @@ Rules add up: a peer gets the union of the grants of every rule it matches, and 
 | `Hmac` | HMAC-SHA256, 16-byte tag, all platforms | Slower on large messages (about 2 GB/s per core) | A policy requires HMAC |
 | `AesGcm` | GMAC tag (about 10 GB/s per core): net8.0 with AES instructions, or .NET Framework through Windows CNG with the named-pipe transport | `Build()` throws where unsupported; refuses `Hmac`-only peers | You'd rather fail than use HMAC |
 | `None` | No tag | A holder of a duplicate connection handle can inject, change, replay or drop frames | Debugging, or a transport authenticated end to end |
+
+**Encryption** (`Security.Encryption`; needs `MessageIntegrity` `Auto` or `AesGcm`):
+
+| Option | Behaviour | Risks | Use when |
+|---|---|---|---|
+| `Off` (default) | Frames are tagged, not encrypted | A process holding a duplicate connection handle, or a sniffer on a remote pipe, reads actions and payloads | Same-machine IPC, which is the common case |
+| `Preferred` | Encrypts with AES-256-GCM, keyed through ECDH P-256, when both sides support it; otherwise connects unencrypted | Silent fallback to plaintext with a peer that predates encryption or a platform without AES-GCM; check `"encrypted"` in the connect log | Rolling out encryption to mixed versions |
+| `Required` | Like `Preferred`, but refuses (settings mismatch) any session that isn't encrypted; `Build()` throws where AES-GCM isn't available | Peers that can't encrypt can't connect | Confidential payloads, or any pipe that might be read by others |
+
+Encryption costs little on top of the AES-GCM tag (see BENCHMARKS.md). It hides the action names and payloads; frame headers remain readable.
 
 `CheckPeerLiveness` (default on) closes a session whose peer process exited while frames keep arriving. `PeerExitGracePeriod` (default 2 s) is how long already-sent frames are accepted after the exit. Leave both as they are.
 

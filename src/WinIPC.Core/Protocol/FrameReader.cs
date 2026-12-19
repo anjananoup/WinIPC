@@ -139,6 +139,11 @@ internal sealed class FrameReader : IDisposable
     /// <summary>A frame that doesn't fit in the buffer: its payload is read from the stream into its own array.</summary>
     private async Task<Frame> ReadLargeAsync(FrameCodec.Header header, Func<FrameKind, int, bool>? pooled, FrameMac? mac, CancellationToken cancellationToken)
     {
+        if (mac is GcmFrameCipherBase cipher)
+        {
+            return await ReadLargeEncryptedAsync(header, pooled, cipher, cancellationToken).ConfigureAwait(false);
+        }
+
         await EnsureAsync(FrameCodec.HeaderSize + header.ActionLength, cancellationToken).ConfigureAwait(false);
         byte[] buffer = Buffer;
         byte[] headerBytes = new byte[FrameCodec.HeaderSize];
@@ -194,6 +199,72 @@ internal sealed class FrameReader : IDisposable
         {
             ArrayPool<byte>.Shared.Return(payload);
             throw;
+        }
+    }
+
+    /// <summary>
+    /// A large frame of an encrypted session. Its action and payload are one ciphertext, so they are read into one pooled
+    /// buffer and decrypted in place; the payload then moves to the buffer's start (pooled frames keep the buffer) or into
+    /// an array of its own.
+    /// </summary>
+    private async Task<Frame> ReadLargeEncryptedAsync(FrameCodec.Header header, Func<FrameKind, int, bool>? pooled, GcmFrameCipherBase cipher, CancellationToken cancellationToken)
+    {
+        byte[] headerBytes = new byte[FrameCodec.HeaderSize];
+        System.Buffer.BlockCopy(Buffer, _start, headerBytes, 0, FrameCodec.HeaderSize);
+        Consume(FrameCodec.HeaderSize);
+
+        int actionLength = header.ActionLength;
+        int length = header.PayloadLength;
+        int total = actionLength + length;
+        bool fromPool = pooled is not null && pooled(header.Kind, length);
+        byte[] work = ArrayPool<byte>.Shared.Rent(total);
+        bool keep = false;
+        try
+        {
+            int received = Math.Min(_end - _start, total);
+            System.Buffer.BlockCopy(Buffer, _start, work, 0, received);
+            Consume(received);
+            while (received < total)
+            {
+                int read = await _stream.ReadAsync(work, received, Math.Min(total - received, ReadSliceSize), cancellationToken).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    throw new EndOfStreamException("The connection closed in the middle of a frame.");
+                }
+
+                received += read;
+            }
+
+            await EnsureAsync(FrameMac.TagSize, cancellationToken).ConfigureAwait(false);
+            bool valid = cipher.Open(headerBytes, work.AsSpan(0, total), Buffer.AsSpan(_start, FrameMac.TagSize));
+            Consume(FrameMac.TagSize);
+            if (!valid)
+            {
+                throw new IpcFrameAuthenticationException();
+            }
+
+            string action = _actions.Get(work, 0, actionLength);
+            byte[] payload;
+            if (fromPool)
+            {
+                System.Buffer.BlockCopy(work, actionLength, work, 0, length); // overlapping move, like memmove
+                payload = work;
+                keep = true;
+            }
+            else
+            {
+                payload = new byte[length];
+                System.Buffer.BlockCopy(work, actionLength, payload, 0, length);
+            }
+
+            return new Frame(header.Kind, header.Flags, header.Sequence, header.CorrelationId, header.TimeoutMs, action, payload, length, fromPool, fromPool);
+        }
+        finally
+        {
+            if (!keep)
+            {
+                ArrayPool<byte>.Shared.Return(work);
+            }
         }
     }
 

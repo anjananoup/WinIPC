@@ -19,6 +19,9 @@ internal sealed class TestLogger : IIpcLogger
         => Entries.Enqueue((level, eventId, message));
 
     public bool Has(int eventId) => Entries.Any(e => e.EventId == eventId);
+
+    /// <summary>Every message logged so far, one per line.</summary>
+    public string Text => string.Join("\n", Entries.Select(e => e.Message));
 }
 
 /// <summary>A fact that runs only on Windows.</summary>

@@ -50,7 +50,11 @@ async Task<IpcHost> RunHostAsync(IIpcTransport transport, bool waitForEnter)
     IpcHost host = new IpcHostBuilder(Endpoint)
         .UseTransport(transport)
         .UseLogger(logger)
-        .Configure(o => o.AppName = "echo-host")
+        .Configure(o =>
+        {
+            o.AppName = "echo-host";
+            o.Security.Encryption = IpcEncryption.Preferred; // encrypt when the client allows it too (it does, below)
+        })
         .Build();
 
     host.Requests.Handle("echo", IpcSerializers.Utf8String, IpcSerializers.Utf8String,
@@ -97,7 +101,11 @@ async Task RunClientAsync(IIpcTransport transport)
     using IpcClient client = new IpcClientBuilder(Endpoint)
         .UseTransport(transport)
         .UseLogger(logger)
-        .Configure(o => o.AppName = "echo-client")
+        .Configure(o =>
+        {
+            o.AppName = "echo-client";
+            o.Security.Encryption = IpcEncryption.Preferred;
+        })
         .Build();
 
     await client.ConnectAsync();

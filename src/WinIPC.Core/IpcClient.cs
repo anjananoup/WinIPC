@@ -85,7 +85,7 @@ public sealed class IpcClient : IDisposable
             session.Disconnected += OnSessionDisconnected;
             Volatile.Write(ref _session, session);
             session.Start();
-            _logger.Write(IpcLogLevel.Information, IpcEventIds.ClientConnected, $"Connected to '{Endpoint}' ({session.Peer}, '{session.PeerAppName}').");
+            _logger.Write(IpcLogLevel.Information, IpcEventIds.ClientConnected, $"Connected to '{Endpoint}' ({session.Peer}, '{session.PeerAppName}', {session.Protection}).");
             await Events.ResubscribeAsync().ConfigureAwait(false);
         }
         finally

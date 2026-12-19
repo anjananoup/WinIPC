@@ -13,13 +13,13 @@ using WinIPC.Windows;
 
 // WinIPC benchmarks. A plain console app with no benchmark framework, so it also runs as a Native AOT binary.
 //
-//   WinIPC.Benchmarks [all|latency|throughput|events|transfer|crypto] [--pipes] [--hmac|--gcm|--no-hmac] [--payload] [--size 10GB] [--chunk 2MB]
+//   WinIPC.Benchmarks [all|latency|throughput|events|transfer|crypto] [--pipes] [--hmac|--gcm|--no-hmac] [--encrypt] [--payload] [--size 10GB] [--chunk 2MB]
 //
 // --pipes uses named pipes (Windows); the default is the in-memory transport, which measures the library itself.
 // Results are indicative: run on an idle machine, Release build, and compare runs on the same machine only.
 
 var settings = Settings.Parse(args);
-Console.WriteLine($"WinIPC benchmarks: {settings.TransportName}, integrity {settings.Integrity}, {RuntimeInformation.OSDescription}, {RuntimeInformation.FrameworkDescription}, {Environment.ProcessorCount} CPUs");
+Console.WriteLine($"WinIPC benchmarks: {settings.TransportName}, integrity {settings.Integrity}{(settings.Encryption == IpcEncryption.Required ? ", encrypted" : "")}, {RuntimeInformation.OSDescription}, {RuntimeInformation.FrameworkDescription}, {Environment.ProcessorCount} CPUs");
 
 switch (settings.Mode)
 {
@@ -45,7 +45,7 @@ switch (settings.Mode)
         await Benchmarks.TransferAsync(settings);
         break;
     default:
-        Console.WriteLine("Usage: WinIPC.Benchmarks [all|latency|throughput|events|transfer|crypto] [--pipes] [--hmac|--gcm|--no-hmac] [--payload] [--size 1GB] [--chunk 2MB]");
+        Console.WriteLine("Usage: WinIPC.Benchmarks [all|latency|throughput|events|transfer|crypto] [--pipes] [--hmac|--gcm|--no-hmac] [--encrypt] [--payload] [--size 1GB] [--chunk 2MB]");
         return 1;
 }
 
@@ -58,6 +58,9 @@ internal sealed class Settings
     public bool Pipes { get; private set; }
 
     public IpcMessageIntegrity Integrity { get; private set; } = IpcMessageIntegrity.Auto;
+
+    /// <summary><c>--encrypt</c>: <see cref="IpcEncryption.Required"/> on both sides.</summary>
+    public IpcEncryption Encryption { get; private set; } = IpcEncryption.Off;
 
     public long TransferSize { get; private set; } = 1L << 30;
 
@@ -86,6 +89,9 @@ internal sealed class Settings
                     break;
                 case "--no-hmac":
                     s.Integrity = IpcMessageIntegrity.None;
+                    break;
+                case "--encrypt":
+                    s.Encryption = IpcEncryption.Required;
                     break;
                 case "--payload":
                     s.Payload = true;
@@ -246,18 +252,20 @@ internal static class Benchmarks
             Console.WriteLine();
             Console.WriteLine("Frame tags through the library (FrameMac.Sign); CNG AES-GCM is what the .NET Framework build uses:");
             Console.WriteLine();
-            Console.WriteLine("| Frame | HMAC-SHA256 | AES-GCM (.NET 8) | AES-GCM (CNG) |");
-            Console.WriteLine("|---|---|---|---|");
+            Console.WriteLine("| Frame | HMAC-SHA256 | AES-GCM (.NET 8) | AES-GCM (CNG) | Encrypted (.NET 8) | Encrypted (CNG) |");
+            Console.WriteLine("|---|---|---|---|---|---|");
             byte[] frameKey = new byte[32];
             using WinIPC.Protocol.FrameMac hmacMac = WinIPC.Protocol.FrameMac.Create(IpcMessageIntegrity.Hmac, frameKey, frameKey);
             using WinIPC.Protocol.FrameMac managedMac = new WinIPC.Protocol.GcmFrameMac(frameKey, frameKey);
             using WinIPC.Protocol.FrameMac cngMac = WinIPC.Windows.Security.CngAesGcm.Create(frameKey, frameKey);
+            using WinIPC.Protocol.FrameMac managedCipher = new WinIPC.Protocol.GcmFrameCipher(frameKey, frameKey);
+            using WinIPC.Protocol.FrameMac cngCipher = WinIPC.Windows.Security.CngAesGcm.CreateCipher(frameKey, frameKey);
             foreach (int size in new[] { 64, 300, 4096, 64 * 1024, 1024 * 1024 })
             {
                 // A zeroed header means no action; the tag goes in the 16 bytes after the frame.
                 byte[] frame = new byte[size + WinIPC.Protocol.FrameMac.TagSize];
                 int iterations = Math.Max(20, (int)(200L * 1024 * 1024 / size));
-                Console.WriteLine($"| {Size(size)} | {Cost(hmacMac)} | {Cost(managedMac)} | {Cost(cngMac)} |");
+                Console.WriteLine($"| {Size(size)} | {Cost(hmacMac)} | {Cost(managedMac)} | {Cost(cngMac)} | {Cost(managedCipher)} | {Cost(cngCipher)} |");
 
                 string Cost(WinIPC.Protocol.FrameMac mac)
                 {
@@ -428,6 +436,7 @@ internal static class Benchmarks
             using IpcHost host = new IpcHostBuilder(endpoint).UseTransport(transport).Configure(o =>
             {
                 o.Security.MessageIntegrity = settings.Integrity;
+                o.Security.Encryption = settings.Encryption;
                 o.MaxConnections = Math.Max(o.MaxConnections, subscribers + 4);
             }).Build();
             host.Events.Topic("tick", t => t.MaxQueuedEvents = 2 * Batch);
@@ -446,6 +455,7 @@ internal static class Benchmarks
                         .Configure(o =>
                         {
                             o.Security.MessageIntegrity = settings.Integrity;
+                            o.Security.Encryption = settings.Encryption;
                             o.MaxQueuedReceivedEvents = 4 * Batch;
                         }).Build();
                     clients.Add(client);
@@ -573,6 +583,7 @@ internal static class Benchmarks
             IpcHost host = new IpcHostBuilder(endpoint).UseTransport(transport).Configure(o =>
             {
                 o.Security.MessageIntegrity = integrity;
+                o.Security.Encryption = settings.Encryption;
                 o.StreamChunkSize = settings.ChunkSize;
                 o.MaxConcurrentRequests = 1024;
                 o.MaxQueuedCommands = 65536;
@@ -582,6 +593,7 @@ internal static class Benchmarks
             IpcClient client = new IpcClientBuilder(endpoint).UseTransport(transport).Configure(o =>
             {
                 o.Security.MessageIntegrity = integrity;
+                o.Security.Encryption = settings.Encryption;
                 o.StreamChunkSize = settings.ChunkSize;
             }).Build();
             await client.ConnectAsync();

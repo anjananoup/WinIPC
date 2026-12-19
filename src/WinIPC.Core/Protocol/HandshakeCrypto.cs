@@ -16,6 +16,7 @@ internal static class HandshakeCrypto
     private static readonly byte[] StreamJoinedLabel = Encoding.ASCII.GetBytes("WinIPC/1 stream joined");
     private static readonly byte[] StreamKeyLabel = Encoding.ASCII.GetBytes("WinIPC/1 stream key");
     private static readonly byte[] GcmKeyLabel = Encoding.ASCII.GetBytes("WinIPC/1 aes-gcm frame key");
+    private static readonly byte[] GcmCipherKeyLabel = Encoding.ASCII.GetBytes("WinIPC/1 aes-gcm cipher key");
 
     public static byte[] RandomBytes(int count)
     {
@@ -53,10 +54,13 @@ internal static class HandshakeCrypto
 
     /// <summary>
     /// The session key mixes the host's fresh secret, the transcript, and the mode's shared secret (if any), so a party
-    /// that lacks the shared secret can't derive it even if it saw every handshake byte.
+    /// that lacks the shared secret can't derive it even if it saw every handshake byte. Encrypted sessions also mix in
+    /// the ECDH secret (<paramref name="agreedSecret"/>), which no handshake byte reveals.
     /// </summary>
-    public static byte[] SessionKey(byte[] hostSecret, byte[] transcriptHash, byte[]? modeSecret)
-        => Mac(hostSecret, SessionLabel, transcriptHash, modeSecret ?? Array.Empty<byte>());
+    public static byte[] SessionKey(byte[] hostSecret, byte[] transcriptHash, byte[]? modeSecret, byte[]? agreedSecret = null)
+        => agreedSecret is null
+            ? Mac(hostSecret, SessionLabel, transcriptHash, modeSecret ?? Array.Empty<byte>())
+            : Mac(hostSecret, SessionLabel, transcriptHash, modeSecret ?? Array.Empty<byte>(), agreedSecret);
 
     public static (byte[] ClientToHost, byte[] HostToClient) DirectionKeys(byte[] sessionKey)
         => (Mac(sessionKey, ClientToHostLabel), Mac(sessionKey, HostToClientLabel));
@@ -72,6 +76,9 @@ internal static class HandshakeCrypto
 
     /// <summary>The AES-256-GCM key for one direction, derived from that direction's key.</summary>
     public static byte[] GcmKey(byte[] directionKey) => Mac(directionKey, GcmKeyLabel);
+
+    /// <summary>The AES-256-GCM encryption key for one direction (<see cref="IpcEncryption"/>), derived from that direction's key.</summary>
+    public static byte[] GcmCipherKey(byte[] directionKey) => Mac(directionKey, GcmCipherKeyLabel);
 
     /// <summary>Compares in time that depends only on the length.</summary>
     public static bool FixedTimeEquals(byte[] a, byte[] b)
@@ -121,9 +128,39 @@ internal abstract class FrameMac : IDisposable
     /// <summary>The algorithm.</summary>
     public abstract IpcMessageIntegrity Integrity { get; }
 
+    /// <summary>
+    /// True when signing encrypts the frame's action and payload in place and checking decrypts them
+    /// (<see cref="GcmFrameCipherBase"/>). Such a MAC changes the buffers it is given.
+    /// </summary>
+    public virtual bool Encrypts => false;
+
     /// <summary>Creates the MAC for a negotiated algorithm (<see cref="IpcMessageIntegrity.Hmac"/> or <see cref="IpcMessageIntegrity.AesGcm"/>).</summary>
-    public static FrameMac Create(IpcMessageIntegrity integrity, byte[] sendKey, byte[] receiveKey)
+    public static FrameMac Create(IpcMessageIntegrity integrity, byte[] sendKey, byte[] receiveKey) => Create(integrity, encrypt: false, sendKey, receiveKey);
+
+    /// <summary>Creates the MAC, or with <paramref name="encrypt"/> the AES-GCM cipher, for a negotiated session.</summary>
+    public static FrameMac Create(IpcMessageIntegrity integrity, bool encrypt, byte[] sendKey, byte[] receiveKey)
     {
+        if (encrypt)
+        {
+            if (integrity != IpcMessageIntegrity.AesGcm)
+            {
+                throw new ArgumentException("Encryption uses AES-GCM.", nameof(integrity));
+            }
+
+#if NET
+            if (GcmFrameMac.IsSupported)
+            {
+                return new GcmFrameCipher(HandshakeCrypto.GcmCipherKey(sendKey), HandshakeCrypto.GcmCipherKey(receiveKey));
+            }
+#else
+            if (PlatformAesGcmCipher is { } cipher)
+            {
+                return cipher(HandshakeCrypto.GcmCipherKey(sendKey), HandshakeCrypto.GcmCipherKey(receiveKey));
+            }
+#endif
+            throw new ArgumentException("AES-GCM encryption is not available here.", nameof(encrypt));
+        }
+
         switch (integrity)
         {
             case IpcMessageIntegrity.Hmac:
@@ -154,6 +191,18 @@ internal abstract class FrameMac : IDisposable
         set => System.Threading.Volatile.Write(ref _platformAesGcm, value);
     }
 
+    private static Func<byte[], byte[], FrameMac>? _platformAesGcmCipher;
+
+    /// <summary>
+    /// Like <see cref="PlatformAesGcm"/>, for AES-GCM encryption (<see cref="GcmFrameCipherBase"/>). Set with it, together
+    /// with <c>KeyAgreement.PlatformKeyAgreement</c>.
+    /// </summary>
+    internal static Func<byte[], byte[], FrameMac>? PlatformAesGcmCipher
+    {
+        get => System.Threading.Volatile.Read(ref _platformAesGcmCipher);
+        set => System.Threading.Volatile.Write(ref _platformAesGcmCipher, value);
+    }
+
 #endif
     /// <summary>True when this build and machine can use <see cref="IpcMessageIntegrity.AesGcm"/>.</summary>
     public static bool AesGcmSupported
@@ -164,6 +213,22 @@ internal abstract class FrameMac : IDisposable
             return GcmFrameMac.IsSupported;
 #else
             return PlatformAesGcm is not null;
+#endif
+        }
+    }
+
+    /// <summary>
+    /// True when this build and machine can encrypt sessions (<see cref="IpcEncryption"/>): AES-GCM encryption and P-256
+    /// key agreement are both available.
+    /// </summary>
+    public static bool EncryptionSupported
+    {
+        get
+        {
+#if NET
+            return GcmFrameMac.IsSupported && KeyAgreement.IsSupported;
+#else
+            return PlatformAesGcmCipher is not null && KeyAgreement.IsSupported;
 #endif
         }
     }
@@ -328,7 +393,7 @@ internal abstract class GcmFrameMacBase : FrameMac
     protected const int MaxHeadLength = FrameCodec.HeaderSize + FrameCodec.MaxActionLength + 1;
 
     /// <summary>The nonce's size in bytes.</summary>
-    protected const int NonceSize = 12;
+    internal const int NonceSize = 12;
 
     public sealed override bool Incremental => false;
 
@@ -398,7 +463,7 @@ internal abstract class GcmFrameMacBase : FrameMac
     }
 
     /// <summary>Four zero bytes, then the frame's 8-byte sequence number from the header.</summary>
-    private static void Nonce(ReadOnlySpan<byte> head, Span<byte> nonce)
+    internal static void Nonce(ReadOnlySpan<byte> head, Span<byte> nonce)
     {
         nonce.Slice(0, 4).Clear();
         head.Slice(8, 8).CopyTo(nonce.Slice(4));

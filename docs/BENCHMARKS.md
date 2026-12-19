@@ -56,6 +56,30 @@ From a few KB up, CNG is as fast as .NET 8's AES-GCM, about 4.4 times HMAC. On t
 
 In the comparison harness, measured against a raw `NamedPipeStream` echo in the same run, a 1 MB request took 3.5–4× the raw pipe's time in rc.1. In rc.2 it takes about 2.1× with the default AES-GCM tags, about 3× with HMAC, and about 1.25× with integrity off.
 
+## Payload encryption (after rc.2)
+
+`Security.Encryption` encrypts each frame's action and payload with AES-256-GCM. CI run of the change (`windows-latest`, 4 CPUs, .NET 8, named pipes, default `Auto` integrity), with and without `--encrypt`:
+
+| | Tagged (AES-GCM) | Encrypted |
+|---|---|---|
+| 16 B request, p50 | 28.0 µs | 26.0 µs |
+| 64 KB request, p50 | 159.3 µs | 147.3 µs |
+| 1 MB request, p50 | 1089.9 µs | 1064.5 µs |
+| 256 B requests, 64 in flight | 399,771 req/s | 300,092 req/s |
+| Commands, 256 in flight | 963,413 msg/s | 881,128 msg/s |
+| 1 GB file transfer | 731 MB/s | 746 MB/s |
+
+Per frame through the library (`crypto` mode):
+
+| Frame | AES-GCM tag (.NET 8) | AES-GCM tag (CNG) | Encrypted (.NET 8) | Encrypted (CNG) |
+|---|---|---|---|---|
+| 64 B | 0.18 µs | 0.18 µs | 0.15 µs | 0.15 µs |
+| 4 KB | 0.60 µs | 0.60 µs | 0.50 µs | 0.50 µs |
+| 64 KB | 7.16 µs | 7.02 µs | 5.84 µs | 5.43 µs |
+| 1 MB | 111.24 µs | 109.19 µs | 84.74 µs | 85.45 µs |
+
+Encrypting costs no more than the tag alone: GCM hashes the same bytes either way, and AES-CTR runs alongside GHASH on AES-NI CPUs. Latency and file transfer don't change beyond run-to-run noise. Throughput with many small requests in flight drops by up to a quarter in this run; part of that is noise between runs on shared CI machines. Encrypted large frames are copied once more on send, which shows up as a little more CPU, not as latency.
+
 ## Pooled messages with `IpcPayload` (after rc.2)
 
 `latency --pipes` and `latency --pipes --payload` in one CI run (GitHub Actions `windows-latest`, default AES-GCM tags). This runner was slower than the one in the table above, so compare the two columns with each other, not with that table.
@@ -127,4 +151,5 @@ Linux VM, 4 CPUs, .NET 8 Native AOT build, HMAC on (measured with rc.1).
 - **Keep several sends in flight for throughput.** A send completes once its frame is written, so a loop that awaits one send at a time gets about 50–75k/s on .NET 8 (slower on .NET Framework, whose pipe async I/O costs more). Starting several sends and awaiting them together lets the session write them in one go.
 - **Fan-out costs one frame tag per subscriber,** because each session has its own key. With 100 subscribers, expect about 10–13k events/s on 4 cores (1–1.3 M deliveries/s) over named pipes. Raise `IpcTopicOptions.MaxQueuedEvents` for bursty topics.
 - **Keep `MessageIntegrity` on `Auto`.** It picks AES-GCM where both sides can use it (on .NET Framework through Windows CNG) and HMAC otherwise, and costs almost nothing on small messages either way.
+- **Turning on `Security.Encryption` costs little** on top of AES-GCM tags: latency and file transfer are unchanged, and pipelined small requests may lose some throughput.
 - **Chunk size barely matters above 64 KB.** 2 MB, the default, keeps the frame count and working set low.
