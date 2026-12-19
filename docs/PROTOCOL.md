@@ -103,7 +103,7 @@ HelloDone  H→C  [status:1][secretLen:u16][hostSecret][textLen:u16][reason]   +
   - Bit 0 (`0x1`, AES-GCM): the sender can use AES-GCM frame tags and, in Hello, the client accepts them.
   - Bit 1 (`0x2`, encryption): in Hello, the client allows encryption (setting `Preferred` or `Required`) and can do it; it is only set together with bit 0. In HelloAck, the host chose to encrypt the session (§5.1); `integrity` is then 2.
   - Bit 2 (`0x4`, encryption required): in Hello, the client refuses a session that isn't encrypted. It lets the host answer status 2 with a reason instead of the client failing later.
-- `mode` is `IpcHandshakeMode`: 1 OS identity, 2 parent-child, 3 pre-shared key, 4 custom. It must match the host's, or the host answers status 2.
+- `mode` is `IpcHandshakeMode`: 1 OS identity, 2 parent-child, 3 pre-shared key, 4 custom, 5 pinned host key. It must match the host's, or the host answers status 2. Hosts that predate mode 5 answer status 2 to it.
 - `integrity` is 0 none, 1 HMAC-SHA256 or 2 AES-GCM. In Hello it is what the client offers; in an accepted HelloAck it is what both sides use from now on. A client set to `Auto` offers 1 with feature bit 0. The host picks:
 
   | Host setting | Client offers 0 | Client offers 1 | Client offers 1 + AES-GCM bit | Client offers 2 |
@@ -114,7 +114,7 @@ HelloDone  H→C  [status:1][secretLen:u16][hostSecret][textLen:u16][reason]   +
   | Auto | status 2 | 1 | 2 if the host supports it, else 1 | 2 if the host supports it, else status 2 |
 
   The client checks the answer against its own setting (`Auto` accepts 1 or 2, the others only themselves) and fails with a settings mismatch otherwise. Integrity 0 is never chosen unless both sides set it. Hosts from before this table required an exact match and ignore `features`, so an `Auto` client still connects to them over HMAC.
-- **Encryption.** The host encrypts when the client set bit 1, the host's setting isn't `Off`, the chosen integrity is 2, and the host can encrypt. It answers status 2 when it requires encryption and won't get it, or when the client set bit 2 and the host won't encrypt. A client that receives bit 1 without having offered it, or with an integrity other than 2, closes the connection; a client that requires encryption and doesn't receive bit 1 (for example from a host that predates encryption) fails with a settings mismatch. Only when HelloAck carries bit 1 do HelloProof and HelloDone carry the key fields above, so peers that predate encryption never see them.
+- **Encryption.** The host encrypts when the client set bit 1, the host's setting isn't `Off`, the chosen integrity is 2, and the host can encrypt. It answers status 2 when it requires encryption and won't get it, or when the client set bit 2 and the host won't encrypt. A client that receives bit 1 without having offered it, or with an integrity other than 2, closes the connection; a client that requires encryption and doesn't receive bit 1 (for example from a host that predates encryption) fails with a settings mismatch. Only when HelloAck carries bit 1, and the mode isn't 5, do HelloProof and HelloDone carry the key fields above, so peers that predate encryption never see them. Mode 5 always agrees on a key, in its proofs, and encryption uses that.
 - Text fields are at most 256 bytes, and auth blobs (including the key fields) at most 4096 bytes. A payload with trailing bytes is rejected.
 - The nonces are 32 random bytes each. On acceptance, `hostSecret` is 32 random bytes.
 
@@ -126,7 +126,7 @@ transcript  = SHA256(HelloPayload ‖ HelloAckPayload)
 clientProof = HMAC(K, "WinIPC/1 client proof" ‖ transcript)
 ```
 
-`K` is the pre-shared key (mode 3) or the child's one-time secret (mode 2). In mode 1 both proofs are empty. In mode 4 they are whatever the custom authenticator produces; it receives both nonces and the transcript hash so it can bind its proofs to this connection. The host proves itself first, so a client never reveals anything about the key to an impostor host. Proofs are compared in constant time.
+`K` is the pre-shared key (mode 3) or the child's one-time secret (mode 2). In mode 1 both proofs are empty. Mode 5 has proofs of its own (below). In mode 4 they are whatever the custom authenticator produces; it receives both nonces and the transcript hash so it can bind its proofs to this connection. The host proves itself first, so a client never reveals anything about the key to an impostor host. Proofs are compared in constant time.
 
 **Session key.**
 
@@ -145,6 +145,17 @@ sessionKey   = HMAC(hostSecret, "WinIPC/1 session key" ‖ transcript ‖ modeSe
 ```
 
 The host sends its key only after checking the client's. `agreed` never crosses the connection, so the session key can't be derived from the handshake bytes in any mode. A tampered key gives the two sides different session keys, and the first frame fails its tag.
+
+**Pinned host key (mode 5).** The host holds a long-term ECDSA P-256 key; the client knows its public key, or SHA-256 of it, in advance. Both proofs carry fresh key-agreement keys, so every mode 5 session uses `agreed` as above, encrypted or not:
+
+```
+hostProof   = [alg:1 = 1][hostPublicKey:65][hostAgreementKey:65][signature:64]
+signature   = ECDSA-P256-SHA256(hostPrivateKey, SHA256("WinIPC/1 pinned host key" ‖ SHA256(HelloPayload) ‖ hostNonce ‖ hostPublicKey ‖ hostAgreementKey)), r ‖ s
+clientProof = clientAgreementKey (65 bytes)
+modeSecret  = empty
+```
+
+The client checks, in this order, before it sends HelloProof: the proof is 195 bytes with algorithm 1; `hostPublicKey` (by its SHA-256) is pinned; it is a point on P-256; the signature verifies. Any failure ends the handshake with nothing sent about the client. The signature binds the host's agreement key to the client's Hello and nonce, so it can't be replayed to another client. The rest of HelloAck is covered by the transcript in the session key. A relay that replaces `clientAgreementKey` (which isn't signed) leaves the two sides with different session keys. Clients are admitted by OS identity, as in mode 1.
 
 ## 5. Integrity
 

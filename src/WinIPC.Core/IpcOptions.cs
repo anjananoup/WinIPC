@@ -225,6 +225,10 @@ public sealed class IpcHostOptions : IpcOptions
         }
 
         RequirePositive(ChildConnectTimeout, nameof(ChildConnectTimeout));
+        if (Security.Handshake.Mode == IpcHandshakeMode.PinnedHostKey && Security.Handshake.SigningKey is null)
+        {
+            throw new ArgumentException("A host uses the pinned-host-key handshake through IpcHandshake.HostKey(key); PinnedHostKey(...) is for clients.");
+        }
     }
 }
 
@@ -241,6 +245,11 @@ public sealed class IpcClientOptions : IpcOptions
         if (Security.Handshake.Mode == IpcHandshakeMode.ParentChild && Security.Handshake.Key is null)
         {
             throw new ArgumentException("A child process uses the parent-child handshake through IpcClientBuilder.UseParentSecret().");
+        }
+
+        if (Security.Handshake.Mode == IpcHandshakeMode.PinnedHostKey && Security.Handshake.Pins is null)
+        {
+            throw new ArgumentException("A client uses the pinned-host-key handshake through IpcHandshake.PinnedHostKey(publicKeys); HostKey(key) is for hosts.");
         }
     }
 }

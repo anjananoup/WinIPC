@@ -189,6 +189,29 @@ public class CngAesGcmTests
         Assert.True(((IpcSession)host.Sessions.Single()).Encrypted);
     }
 
+    [WindowsFact]
+    public async Task Named_pipe_sessions_use_pinned_host_keys_on_every_build()
+    {
+        // On .NET Framework this runs ECDSA through ECDsaCng and the key agreement through CNG.
+        Assert.True(KeyAgreement.IsSupported);
+        string name = "winipc-test-" + Guid.NewGuid().ToString("N");
+        using IpcHostKey key = IpcHostKey.Create();
+        using IpcHostKey other = IpcHostKey.Create();
+        using IpcHost host = new IpcHostBuilder(name).UseNamedPipes().Configure(o => o.Security.Handshake = IpcHandshake.HostKey(key)).Build();
+        host.Requests.Handle("echo", IpcSerializers.Bytes, IpcSerializers.Bytes, (byte[] body, IpcRequestContext _) => body);
+        await host.StartAsync();
+
+        using (IpcClient client = new IpcClientBuilder(name).UseNamedPipes().Configure(o => o.Security.Handshake = IpcHandshake.PinnedHostKeyFingerprints(key.Fingerprint)).Build())
+        {
+            await client.ConnectAsync();
+            byte[] body = Bytes(1000, 3);
+            Assert.Equal(body, (await client.Requests.SendAsync("echo", body, IpcSerializers.Bytes, IpcSerializers.Bytes)).Value);
+        }
+
+        using IpcClient wrongPin = new IpcClientBuilder(name).UseNamedPipes().Configure(o => o.Security.Handshake = IpcHandshake.PinnedHostKey(other.PublicKey)).Build();
+        await Assert.ThrowsAsync<IpcHandshakeException>(() => wrongPin.ConnectAsync());
+    }
+
     private static byte[] Bytes(int length, int seed)
     {
         var bytes = new byte[length];
