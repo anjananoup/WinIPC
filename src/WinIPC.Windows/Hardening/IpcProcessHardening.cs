@@ -124,8 +124,9 @@ public sealed class IpcHardeningResult
 /// </summary>
 /// <remarks>
 /// <para><b>Behaviour:</b> call <see cref="Apply"/> once, early in <c>Main</c>, before loading plugins or starting
-/// threads. Each step is independent: one that Windows refuses (an older Windows version, a policy already set) is
-/// reported in the result and the others still run. Nothing can be undone for the life of the process.</para>
+/// threads. Each step is independent: one that Windows refuses (an older Windows version, a conflicting policy) is
+/// reported in the result and the others still run. Calling it again is harmless: policies already in place count as
+/// applied. Nothing can be undone for the life of the process.</para>
 /// <para><b>Recommendation:</b> apply the defaults in client apps that hold anything worth stealing (session keys,
 /// tokens, user data), log the result, and test the off-by-default steps before turning them on. For real isolation from
 /// same-user code, run the host as a service or elevated, or the client in an AppContainer (DESIGN.md §5.5).</para>
@@ -215,8 +216,16 @@ public static class IpcProcessHardening
         return GetProcessMitigationPolicy(GetCurrentProcess(), policy, &flags, (UIntPtr)sizeof(uint)) != 0 ? flags : null;
     }
 
+    /// <summary>Sets a policy's flags, or does nothing when they are already set (a second Apply, or a policy set at launch).</summary>
     private static unsafe string? SetPolicy(int policy, uint flags)
-        => SetProcessMitigationPolicy(policy, &flags, (UIntPtr)sizeof(uint)) != 0 ? null : LastError();
+    {
+        if (ReadPolicy(policy) is uint current && (current & flags) == flags)
+        {
+            return null;
+        }
+
+        return SetProcessMitigationPolicy(policy, &flags, (UIntPtr)sizeof(uint)) != 0 ? null : LastError();
+    }
 
     private static string LastError() => "Win32 error " + Marshal.GetLastWin32Error();
 

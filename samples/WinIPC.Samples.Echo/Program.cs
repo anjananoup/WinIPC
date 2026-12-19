@@ -45,6 +45,7 @@ switch (mode)
         }
 
         Console.WriteLine(hardening.AllApplied ? "hardening: all applied" : "hardening: some steps failed");
+        Console.WriteLine($"hardening: second apply {(IpcProcessHardening.Apply().AllApplied ? "harmless" : "failed")}");
 
         // Another process of this user would open us by PID like this; the new DACL must refuse handle duplication.
         Console.WriteLine($"hardening: dup-handle access by PID {(SelfCheck.CanDuplicateHandles() ? "allowed" : "denied")}");
