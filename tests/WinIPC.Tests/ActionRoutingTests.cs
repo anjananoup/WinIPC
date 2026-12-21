@@ -186,6 +186,24 @@ public sealed class ActionRoutingTests : IDisposable
     }
 
     [Fact]
+    public async Task Skipped_candidates_are_audited_by_the_router()
+    {
+        await StartHostAsync("running-a", "r");
+        Register("gone-a", priority: 10);
+        Register("running-a");
+        var sink = new AuditTests.RecordingSink();
+        using IpcActionRouter router = NewRouter(o => o.AuditSink = sink);
+
+        Assert.Equal("r:x", (await router.SendAsync(Print, "x", Str, Str)).Value);
+        IpcSecurityAuditEvent e = Assert.Single(sink.Events, x => x.EventId == IpcEventIds.ActionCandidateSkipped);
+        Assert.Equal(IpcSecurityAuditSource.Router, e.Source);
+        Assert.Equal(IpcSecurityAuditCategory.Activation, e.Category);
+        Assert.Contains("'gone-a'", e.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(sink.Events, x => x.EventId == IpcEventIds.ActionRouted);   // ordinary routing isn't audited
+        Assert.True(_routerLog.Has(IpcEventIds.ActionCandidateSkipped));
+    }
+
+    [Fact]
     public async Task Untrusted_hosts_are_skipped_before_the_client_sends_anything()
     {
         if (!Protocol.KeyAgreement.IsSupported)

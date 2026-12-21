@@ -20,6 +20,58 @@ public class IpcOptions
     public IIpcLogger Logger { get; set; } = NullIpcLogger.Instance;
 
     /// <summary>
+    /// Receives security events (connections, refused peers, failed handshakes, denied permissions, integrity failures,
+    /// limits, activation, handle passing, broker changes) apart from debug logging. Default null: no auditing.
+    /// <see cref="IpcSecurityAudit.CategoryOf"/> lists which event IDs are sent.
+    /// </summary>
+    /// <remarks>
+    /// <para>Behaviour: every security event also still goes to <see cref="Logger"/> as before, at its usual level. The sink
+    /// sees it whatever the logger's level, and can't change any decision.</para>
+    /// <para>Risks: none to IPC (sink exceptions are caught), but the events identify processes and users, so the audit store
+    /// needs the same protection as logs. A slow sink slows the thread that made the decision, sometimes the handshake.
+    /// With a sink set, debug-level log text is also built.</para>
+    /// <para><b>Recommended</b> for hosts that admit more than one app, services, and anything whose refusals you want to
+    /// alert on. Set it before building the host or client.</para>
+    /// </remarks>
+    public IIpcSecurityAuditSink? AuditSink { get; set; }
+
+    private AuditingLogger? _auditingLogger;
+    private IpcSecurityAuditSource _auditSource;
+    private string _auditEndpoint = string.Empty;
+
+    /// <summary>Names the host or client these options belong to, for <see cref="IpcSecurityAuditEvent"/>.</summary>
+    internal void BindAudit(IpcSecurityAuditSource source, string endpoint)
+    {
+        _auditSource = source;
+        _auditEndpoint = endpoint;
+        _auditingLogger = null;
+    }
+
+    /// <summary>The logger the library writes to: <see cref="Logger"/>, wrapped to also feed <see cref="AuditSink"/> when one is set.</summary>
+    internal IIpcLogger ActiveLogger
+    {
+        get
+        {
+            IIpcSecurityAuditSink? sink = AuditSink;
+            IIpcLogger logger = Logger;
+            if (sink is null)
+            {
+                return logger;
+            }
+
+            AuditingLogger? cached = _auditingLogger;
+            if (cached is not null && ReferenceEquals(cached.Inner, logger) && ReferenceEquals(cached.Sink, sink))
+            {
+                return cached;
+            }
+
+            var created = (AuditingLogger)AuditingLogger.Wrap(logger, sink, _auditSource, _auditEndpoint);
+            _auditingLogger = created;
+            return created;
+        }
+    }
+
+    /// <summary>
     /// The largest Request, Response or Command payload this side accepts, in bytes. Default 4 MB.
     /// Each side announces its limit during the handshake and never sends more than the peer's limit. 1 KB to 64 MB.
     /// </summary>

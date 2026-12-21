@@ -88,7 +88,7 @@ internal sealed class IpcSession : IIpcSession, IIpcRequestSender, IIpcCommandSe
         _connection = connection;
         _stream = connection.Stream;
         _options = options;
-        _logger = options.Logger;
+        _logger = options.ActiveLogger;
         _requestHandlers = requestHandlers;
         _commandHandlers = commandHandlers;
         _requestSlots = new SemaphoreSlim(options.MaxConcurrentRequests, options.MaxConcurrentRequests);

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Security audit sink.** This is the last v1 item from DESIGN.md §9 that was missing.
+  - Set `IpcOptions.AuditSink` (hosts and clients) or `IpcActionRouterOptions.AuditSink` to an `IIpcSecurityAuditSink`. It receives an `IpcSecurityAuditEvent` for each security decision, apart from debug logging: connections, peer identity, refused peers, failed handshakes, denied permissions, integrity failures, limits, activation, handle passing and broker changes.
+  - `IpcSecurityAudit.CategoryOf(eventId)` lists which event IDs are audited.
+  - Off by default. The logger gets exactly the same entries as before, and with no sink nothing changes. Sink exceptions are caught.
+  - See docs/DESIGN.md §9.11 and docs/SECURITY.md §4.
+- **Docs:** DESIGN.md §10–11 no longer describe frame kinds and APIs from the early plan.
+- **Tests:** the activation tests allow a running host 5 s instead of 1 s to answer, which removes a failure seen once under a loaded full-suite run.
+
 ## 1.0.0-rc.3
 
 **Everything planned for v2 except three small items, plus the v1 improvements found after rc.2.** Typed contracts from a source generator, payload encryption, pinned host keys, Android-style action routing with activation, secure handle passing, a broker-elected broadcast bus, and a client process hardening helper. Every new security option is off or set to the Windows default unless documented otherwise, and docs/SECURITY.md gives each one's behaviour, risks and a recommendation. Still planned: a MessagePack adapter, metrics and tracing hooks, and batch file transfer (docs/DESIGN.md §13).

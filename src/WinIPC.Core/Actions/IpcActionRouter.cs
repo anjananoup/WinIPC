@@ -56,6 +56,13 @@ public sealed class IpcActionRouterOptions
     public IIpcLogger Logger { get; set; } = NullIpcLogger.Instance;
 
     /// <summary>
+    /// Receives the router's security events: candidates skipped because they failed the trust rules or weren't running,
+    /// and apps started or that failed to start. Default null. The clients the factory builds audit through their own
+    /// <c>IpcOptions.AuditSink</c>. See <see cref="IIpcSecurityAuditSink"/> for behaviour and risks.
+    /// </summary>
+    public IIpcSecurityAuditSink? AuditSink { get; set; }
+
+    /// <summary>
     /// The default order: higher <see cref="IpcActionRegistration.Priority"/> first, then <see cref="IpcActionScope.Machine"/>
     /// entries before per-user ones, then older registrations before newer ones (an app that registers later can't push
     /// an existing one aside by being newer), then by endpoint name.
@@ -130,7 +137,7 @@ public sealed class IpcActionRouter : IDisposable
         _clientFactory = clientFactory ?? throw new ArgumentNullException(nameof(clientFactory));
         _options = options ?? new IpcActionRouterOptions();
         _options.Validate();
-        _logger = _options.Logger;
+        _logger = AuditingLogger.Wrap(_options.Logger, _options.AuditSink, IpcSecurityAuditSource.Router, string.Empty);
     }
 
     /// <summary>The registered apps for <paramref name="action"/>, filtered and in the order the router would try them.</summary>

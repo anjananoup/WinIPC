@@ -23,7 +23,8 @@ public sealed class IpcClient : IDisposable
         Endpoint = endpoint;
         _transport = transport;
         _options = options;
-        _logger = options.Logger;
+        options.BindAudit(IpcSecurityAuditSource.Client, endpoint);
+        _logger = options.ActiveLogger;
         Requests = new IpcClientRequests(this);
         Commands = new IpcClientCommands(this);
         Events = new IpcClientEvents(this, options);

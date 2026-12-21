@@ -434,7 +434,7 @@ completed: file =>   // ReceivedFile { Path, Size, Sha256, Sender, Duration }
 | 2 | **Activation** *(v2, done: §9.7)* | Start the target through URI protocol activation, a registered exe or a custom `IActivator`, and queue messages until it connects |
 | 3 | **Secure handle passing** *(v2, done: §9.8)* | Send file, event or shared-memory handles with `DuplicateHandle` into a verified peer. This covers rare zero-copy needs without a shared-memory transport. |
 | 4 | **Peer validation hooks** | `OnPeerConnecting(PeerIdentity) → Accept/Reject` |
-| 5 | **Security audit sink** | `ISecurityAuditSink`, kept apart from debug logging |
+| 5 | **Security audit sink** *(done: §9.11)* | `IIpcSecurityAuditSink`, kept apart from debug logging |
 | 6 | **Logging** | `IIpcLogger` with event IDs and payload redaction by default, plus an MEL adapter |
 | 7 | **Metrics and tracing hooks** *(v2)* | `IIpcMetrics` callbacks and a W3C `traceparent` in the frame header |
 | 8 | **Quotas and rate limits** | Per identity, per message type |
@@ -631,6 +631,28 @@ await bus.PublishAsync("price", "42", IpcSerializers.Utf8String);
 
 Arbitrary code guard (no dynamic code) isn't offered: it stops .NET's JIT. Thread objects keep their default DACL, and same-user code can still tamper with the app's files, so this raises the bar without removing SECURITY.md known limit 1. The Native AOT sample's `harden` mode applies the defaults, checks that opening itself by PID for `PROCESS_DUP_HANDLE` is denied, then runs the full demo; CI runs it on Windows.
 
+### 9.11 Security audit sink
+
+`IpcOptions.AuditSink` (hosts and clients) and `IpcActionRouterOptions.AuditSink` take an `IIpcSecurityAuditSink`. It receives an `IpcSecurityAuditEvent` for every security decision, apart from debug logging. Each event has a timestamp, event ID, category, level, source (host, client or router), endpoint and message.
+
+| Category | Event IDs |
+|---|---|
+| Connection | PeerConnected, PeerDisconnected, ClientConnected, PeerIdentityResolved |
+| Authentication | HandshakeFailed, HandshakeTimeout, PeerRejected, HostNotTrusted, SecurityMismatch, HandshakeProofFailed |
+| Authorization | PermissionDenied, AccessRevoked, EventDenied, StreamChannelRejected |
+| Integrity | FrameAuthenticationFailed, ProtocolViolation, FrameTooLarge, PeerProcessExited |
+| Limit | ConnectionLimitReached, RequestRejectedBusy, SlowConsumerDisconnected |
+| Activation | ActionsAdvertised, ActionCandidateSkipped, ActionAppActivated, ActionActivationFailed |
+| Handle | HandleReceived, HandleRefused, HandleExpired, HandleSendFailed |
+| Broker | BusBrokerElected, BusBrokerStepDown |
+
+`IpcSecurityAudit.CategoryOf(eventId)` gives the table in code.
+
+- **How it works.** The library writes each entry through a wrapper around the user's logger. The wrapper passes every entry to the logger exactly as before, with the logger's own level filter, and copies security events to the sink whatever the logger's level. No security decision is changed or moved, and no sink means no wrapper, so the logger is used directly as before.
+- **Failure isolation.** An exception from the sink is caught, as with loggers, and the logger still gets the entry.
+- **Cost.** With a sink set, debug-level text is built even if the logger doesn't want it, because some security events (peer identity, received handles) are logged at that level.
+- **Privacy.** Events carry the log text: PIDs, app names, image paths, SIDs, action names, never payloads.
+
 ## 10. Frame format (v1)
 
 > The complete, normative description of every frame and payload, including events, streams and the key schedule, is in [PROTOCOL.md](PROTOCOL.md). This section is the original overview.
@@ -641,8 +663,8 @@ The pipe runs in byte mode. Every frame is a fixed 32-byte header, then the acti
 |---|---|---|---|
 | 0 | Magic `WI` | 2 | |
 | 2 | Version | 1 | Currently 1 |
-| 3 | Kind | 1 | Control: Hello, HelloAck, HelloProof, HelloDone, Ping, Pong, Cancel, Goodbye, ProtocolError. Request: Request, Response. Command: Command, CommandAck. Event and Stream kinds are reserved. |
-| 4 | Flags | 2 | AckRequired, Final, Compressed (reserved), Encrypted (reserved) |
+| 3 | Kind | 1 | Control: Hello, HelloAck, HelloProof, HelloDone, Ping, Pong, Cancel, Goodbye, ProtocolError. Request: Request, Response. Command: Command, CommandAck. Events, streams and handle passing add their own kinds (PROTOCOL.md §3). |
+| 4 | Flags | 2 | AckRequired, Final, Compressed (reserved), Encrypted (reserved: encryption is negotiated in the handshake instead, PROTOCOL.md §5.1) |
 | 6 | ActionLength | 2 | UTF-8 byte length of the action or topic name, at most 256 |
 | 8 | Sequence | 8 | Per direction, starts at 1, must increase by exactly 1 |
 | 16 | CorrelationId / StreamId | 8 | |
@@ -701,11 +723,13 @@ host.Requests.Handle("whoami", IpcSerializers.Utf8String, IpcSerializers.Utf8Str
     (string _, IpcRequestContext ctx) => ctx.Sender.Identity.PackageFamilyName ?? ctx.Sender.Identity.ImagePath ?? "?");
 ```
 
-Planned for later phases (shape may change):
+A security preset and an audit sink:
 
 ```csharp
-    .Security(SecurityPreset.PackagedApps("Contoso.Client_8wekyb3d8bbwe"))   // Phase 2-3
-    .Audit(myAuditSink)                                                      // Phase 3
+IpcHost host = new IpcHostBuilder("com.contoso.agent")
+    .UseNamedPipes(IpcSecurityPreset.PackagedApps("Contoso.Client_8wekyb3d8bbwe"))
+    .Configure(o => o.AuditSink = myAuditSink)                              // §9.11
+    .Build();
 ```
 
 ---

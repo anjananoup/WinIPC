@@ -30,7 +30,7 @@ public sealed class IpcClientEvents : IIpcEventEndpoint
     internal IpcClientEvents(IpcClient client, IpcClientOptions options)
     {
         _client = client;
-        _logger = options.Logger;
+        _logger = options.ActiveLogger;
         _dispatcher = new EventDispatcher(options);
     }
 

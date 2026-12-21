@@ -32,6 +32,7 @@ Release candidate for 1.0 (`1.0.0-rc.3`, not yet on NuGet). **All v1 phases (0â€
 - **Broker mode:** `IpcBus` broadcasts between apps with no dedicated host; a named mutex elects a broker, and another member takes over when it exits.
 - **Handle passing:** files, shared memory, events, mutexes and semaphores passed to the peer with least access, verified on arrival, off by default (`IpcHandles`, `IpcSharedMemory`).
 - **Implicit routing:** hosts advertise actions in a registry (the Windows registry, per user or machine-wide), and `IpcActionRouter` sends to an action without knowing the endpoint. With an activator it starts the app first if none is running.
+- **Security audit:** `IpcOptions.AuditSink` receives every security decision (refused peers, failed handshakes, denied permissions, integrity failures, limits, handle passing) apart from debug logging; off by default.
 - **Hardening:** fuzzing in CI, benchmarks, a wire protocol spec and a security review.
 
 | Package | Contents |
