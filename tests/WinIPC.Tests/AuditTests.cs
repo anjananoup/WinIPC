@@ -169,6 +169,7 @@ public class AuditTests
         await host.StartAsync();
         using IpcClient client = new IpcClientBuilder(name).UseNamedPipes().Build();
 #pragma warning restore CA1416
+        await client.ConnectAsync();
         Assert.Equal("x", (await client.Requests.SendAsync("echo", "x", Str, Str)).Value);
 
         Assert.True(await TaskTestExtensions.EventuallyAsync(() => sink.Has(IpcEventIds.PeerConnected)));
