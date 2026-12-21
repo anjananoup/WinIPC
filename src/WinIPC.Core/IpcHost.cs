@@ -35,7 +35,8 @@ public sealed class IpcHost : IDisposable
         Endpoint = endpoint;
         _transport = transport;
         _options = options;
-        _logger = options.Logger;
+        options.BindAudit(IpcSecurityAuditSource.Host, endpoint);
+        _logger = options.ActiveLogger;
         _options.FindChildLaunch = FindChildLaunch;
         Events = new IpcHostEvents(options);
         Streams = new IpcHostStreams(this);

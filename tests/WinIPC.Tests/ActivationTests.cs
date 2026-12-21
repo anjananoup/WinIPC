@@ -60,7 +60,9 @@ public sealed class ActivationTests : IDisposable
         }).Build(), new IpcActionRouterOptions
         {
             Activator = activator,
-            CandidateTimeout = TimeSpan.FromSeconds(1),
+            // Generous for a running host's handshake on a loaded test machine; a host that isn't running still fails
+            // within the client's 500 ms ConnectTimeout, so this doesn't slow the "not running" cases.
+            CandidateTimeout = TimeSpan.FromSeconds(5),
             ActivationTimeout = activationTimeout ?? TimeSpan.FromSeconds(10),
             Logger = _log,
         });

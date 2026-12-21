@@ -106,7 +106,7 @@ public sealed class IpcBus : IDisposable
         var builder = new IpcClientBuilder(Endpoint);
         _options.ConfigureClient!(builder);
         _client = builder.Build();
-        _logger = builder.Options.Logger;
+        _logger = builder.Options.ActiveLogger;
         _client.Disconnected += (_, _) => OnDisconnected();
     }
 

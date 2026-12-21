@@ -67,7 +67,7 @@ internal sealed class EventDispatcher
     public EventDispatcher(IpcOptions options)
     {
         _options = options;
-        _logger = options.Logger;
+        _logger = options.ActiveLogger;
         _maxQueuedBytes = options.MaxQueuedReceivedEventBytes;
         _queue = Channel.CreateBounded<QueuedEvent>(new BoundedChannelOptions(options.MaxQueuedReceivedEvents)
         {

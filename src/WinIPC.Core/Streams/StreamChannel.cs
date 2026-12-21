@@ -58,7 +58,7 @@ internal sealed class StreamChannel
 
     public IpcOptions Options => _session.Options;
 
-    public IIpcLogger Logger => _session.Options.Logger;
+    public IIpcLogger Logger => _session.Options.ActiveLogger;
 
     public event Action<StreamChannel>? Closed;
 

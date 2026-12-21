@@ -30,7 +30,7 @@ public sealed class IpcHostEvents : IIpcEventEndpoint
     internal IpcHostEvents(IpcHostOptions options)
     {
         _options = options;
-        _logger = options.Logger;
+        _logger = options.ActiveLogger;
         _local = new EventDispatcher(options);
         _hostSender = new Lazy<IpcEventSender>(() =>
         {

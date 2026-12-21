@@ -181,6 +181,13 @@ Encryption costs little on top of the AES-GCM tag (see BENCHMARKS.md). It hides 
 
 Handle passing doesn't widen what Windows allows: the receiver pulls only from a sender it can already open with `PROCESS_DUP_HANDLE`, and a push is accepted only from a sender that proves it can reach into the receiver, a right that already lets it do far more (limit 1). A forged push naming one of the receiver's own handles is refused without the value being used. A process that denies `PROCESS_DUP_HANDLE` to others (a hardened or protected process) can't be pulled from or pushed into; between two such processes sharing fails with `HandleTransferFailed`. Treat data read through a received handle as untrusted: copy shared memory out before validating it, because a writable peer can change it between your check and your use.
 
+**Security audit sink** (`IpcOptions.AuditSink`, `IpcActionRouterOptions.AuditSink`; DESIGN.md §9.11):
+
+| Option | Behaviour | Risks | Use when |
+|---|---|---|---|
+| No sink (default) | Security events go only to the logger, at their usual levels | Refusals logged at debug level (peer identity, received handles) are lost unless the logger records debug | Development, or a logger you already alert on |
+| `AuditSink = sink` | Every security event also reaches the sink, whatever the logger's level; the logger is unchanged | Events identify processes and users, so protect the store. A slow sink slows the thread that decided, sometimes the handshake. Debug text is built | **Recommended** for services and hosts that admit more than one app |
+
 **Process hardening** (`IpcProcessHardening.Apply(IpcHardeningOptions)`, WinIPC.Windows; DESIGN.md §9.10). Every step is independent and reported; none can be undone.
 
 | Option | Default | Behaviour | Risks | Use when |
@@ -228,7 +235,7 @@ The review covered the protocol layer, handshake and key schedule, session state
 - **Rejection messages** say *that* a client was refused, not which rule it failed (no probing of the allowlist). Unknown and forbidden topics and actions get the same answer.
 - **Stream tickets.** Single-use, 32 random bytes, expire after twice the handshake timeout, at most one per session. A join needs the session key, the same PID and the same start time.
 - **Stream data.** Strict chunk order, window enforcement, size limits against both the announced total and `MaxFileSize`, SHA-256 over the stored bytes, partial files removed or kept only for the same sender app, expired partials purged.
-- **Logging.** Payload contents are never logged. Exception details are sent to peers only when `IncludeExceptionDetails` is on.
+- **Logging and auditing.** Payload contents are never logged or audited. Exception details are sent to peers only when `IncludeExceptionDetails` is on.
 - **AES-GCM frame tags (1.0.0-rc.2).** GCM is only safe if a nonce is never reused under a key. The nonce is the sender's sequence number, which starts at 1 and only grows, under keys that are new for every session and every stream connection (each derived through HMAC from the session key with its own label), so it can't repeat. A replayed frame carries a valid tag for its old sequence number and is rejected by the sequence check. Changing the integrity offer or answer in the handshake changes the transcript and therefore the session key, so the session fails rather than weakens, and `None` is only chosen when both sides set it. `LargePayloadTests` flips bytes across every part of a frame and checks that each change is caught; the live fuzz test runs AES-GCM sessions.
 - **Pooled receive buffers (1.0.0-rc.2).** Request, response and command payloads of 16 KB or more are rented from `ArrayPool<byte>.Shared`. Each frame has one owner that gives the buffer back once, after the handler or the waiting caller has deserialized it; giving it back twice is impossible (`Frame.Release` is idempotent), and a frame that is dropped without release is simply collected. Serializers only see a span of exactly the payload length, so bytes left in a reused buffer are never exposed. `LargePayloadTests` runs 48 concurrent mixed-size requests and checks every echo byte for byte.
 - **Pooled send buffers and `IpcPayload` (1.0.0-rc.3).**
